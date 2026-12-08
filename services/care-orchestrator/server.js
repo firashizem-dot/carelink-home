@@ -47,7 +47,7 @@ const view = (w) => w && {
   const app = express();
   app.use(express.json());
   app.get('/health', (req, res) => res.json({ status: 'UP' }));
-  app.use(OpenApiValidator.middleware({ apiSpec: cfg.openapiPath, validateRequests: true, validateResponses: false }));
+  app.use(OpenApiValidator.middleware({ apiSpec: cfg.openapiPath, validateRequests: true, validateResponses: false, validateSecurity: false }));
   app.post('/orchestrator/v1/admissions', (req, res) => {
     const wf = engine.start('ADMISSION', req.body);
     log('admission requested', { workflowId: wf.id, correlationId: req.get('x-request-id') || '-' });

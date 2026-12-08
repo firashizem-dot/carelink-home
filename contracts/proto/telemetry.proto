@@ -142,6 +142,7 @@ message MonitoringProfile {
   string zone = 4;
   int32 sampling_seconds = 5;  // wall-clock seconds between kit readings
   repeated Rule rules = 6;
+  string insured_id = 7;       // CNAM insured ID: lets the hub check that a signed-in patient reads only their own vitals
 }
 
 message ProfileAck {

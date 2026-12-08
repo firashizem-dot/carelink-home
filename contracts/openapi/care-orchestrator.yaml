@@ -8,6 +8,10 @@ info:
     S3 (GraphQL) and S4 (gRPC). WF-2 (deterioration escalation) is started by
     alerts from the S4 stream and is only observed through this API.
     The workflow ID is propagated to every service as the correlation ID.
+    Security: reserved to the ward administrator (role ADMIN), checked by the
+    API gateway on the Keycloak access token.
+security:
+  - bearerAuth: []
 servers:
   - url: /orchestrator/v1
 paths:
@@ -41,6 +45,8 @@ paths:
         '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Workflow' } } } }
         '404': { description: Not found }
 components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer, bearerFormat: JWT, description: Keycloak access token with role ADMIN }
   schemas:
     WorkflowStatus:
       type: string

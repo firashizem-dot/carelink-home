@@ -1,0 +1,218 @@
+{
+  "realm": "homeward",
+  "enabled": true,
+  "displayName": "HomeWard",
+  "sslRequired": "none",
+  "registrationAllowed": false,
+  "loginWithEmailAllowed": true,
+  "accessTokenLifespan": 900,
+  "ssoSessionIdleTimeout": 3600,
+  "ssoSessionMaxLifespan": 36000,
+  "bruteForceProtected": true,
+  "failureFactor": 10,
+  "roles": {
+    "realm": [
+      {
+        "name": "PATIENT",
+        "description": "Patient followed at home: own record, visits, check-ins, readings"
+      },
+      {
+        "name": "NURSE",
+        "description": "Home care nurse: ward board, tour, live alerts"
+      },
+      {
+        "name": "PHYSICIAN",
+        "description": "Ward physician: ward board, escalations, live alerts"
+      },
+      {
+        "name": "ADMIN",
+        "description": "Ward administrator: admissions, workflows, coverage desk, capacity"
+      }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "homeward-web",
+      "name": "HomeWard web client",
+      "enabled": true,
+      "publicClient": true,
+      "directAccessGrantsEnabled": true,
+      "standardFlowEnabled": true,
+      "redirectUris": [
+        "http://localhost:8080/*"
+      ],
+      "webOrigins": [
+        "+"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "+"
+      },
+      "protocolMappers": [
+        {
+          "name": "insuredId",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "insuredId",
+            "claim.name": "insuredId",
+            "jsonType.label": "String",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        },
+        {
+          "name": "staffId",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "staffId",
+            "claim.name": "staffId",
+            "jsonType.label": "String",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "patient.bensalah",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Mohamed",
+      "lastName": "Ben Salah",
+      "email": "patient.bensalah@homeward.tn",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "patient123",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "PATIENT"
+      ],
+      "attributes": {
+        "insuredId": [
+          "1000000001"
+        ]
+      }
+    },
+    {
+      "username": "patient.trabelsi",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Amira",
+      "lastName": "Trabelsi",
+      "email": "patient.trabelsi@homeward.tn",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "patient123",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "PATIENT"
+      ],
+      "attributes": {
+        "insuredId": [
+          "1000000002"
+        ]
+      }
+    },
+    {
+      "username": "patient.gharbi",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Hedi",
+      "lastName": "Gharbi",
+      "email": "patient.gharbi@homeward.tn",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "patient123",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "PATIENT"
+      ],
+      "attributes": {
+        "insuredId": [
+          "1000000003"
+        ]
+      }
+    },
+    {
+      "username": "nurse.hamdi",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Rania",
+      "lastName": "Hamdi",
+      "email": "nurse.hamdi@homeward.tn",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "nurse123",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "NURSE"
+      ],
+      "attributes": {
+        "staffId": [
+          "NUR-01"
+        ]
+      }
+    },
+    {
+      "username": "dr.ayari",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Nadia",
+      "lastName": "Ayari",
+      "email": "dr.ayari@homeward.tn",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "doctor123",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "PHYSICIAN"
+      ],
+      "attributes": {
+        "staffId": [
+          "PHY-01"
+        ]
+      }
+    },
+    {
+      "username": "admin.ward",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Leila",
+      "lastName": "Mansour",
+      "email": "admin.ward@homeward.tn",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "admin123",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "ADMIN"
+      ]
+    }
+  ]
+}

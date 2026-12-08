@@ -12,6 +12,25 @@ x-demo-clock: &demo-clock
   TIME_SCALE: ${TIME_SCALE:-2880}            # simulated seconds per real second (1 real minute = 2 simulated days)
 
 services:
+  keycloak:                                  # identity provider (OpenID Connect): users, roles, signed access tokens
+    image: quay.io/keycloak/keycloak:26.0.7
+    command: start-dev --import-realm
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin     # Keycloak console: http://localhost:8080/auth/admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_HTTP_RELATIVE_PATH: /auth           # reached through the gateway, same origin as the web client
+      KC_HOSTNAME: http://localhost:8080/auth  # public address written in the tokens (issuer)
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"  # the gateway fetches the signing keys at keycloak:8080
+      KC_HEALTH_ENABLED: "true"
+    volumes: [./keycloak/realm-homeward.json:/opt/keycloak/data/import/realm-homeward.json:ro]
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /auth/health/ready HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 20s
+
   legacy-bridge:                             # S1 - SOAP
     build: { context: ., dockerfile: services/legacy-bridge/Dockerfile }
     environment:
@@ -20,6 +39,7 @@ services:
       SOAP_DESK_USER: guichet
       SOAP_DESK_PASSWORD: guichet-demo
       CERT_SECRET: ${CERT_SECRET:-demo-his-signing-secret}
+      LEGACY_REVIEW_SECONDS: ${LEGACY_REVIEW_SECONDS:-4}  # how long a prior authorization stays under review
     volumes: [legacy-data:/data]
     networks: [backend]
     healthcheck: { test: ["CMD", "wget", "-qO-", "http://localhost:8081/health"], <<: *health }
@@ -75,6 +95,7 @@ services:
       - "9090:9090"                          # device kits: native gRPC
     networks: [edge, backend]
     depends_on:
+      keycloak: { condition: service_healthy }
       care-orchestrator: { condition: service_healthy }
       web-client: { condition: service_started }
 

@@ -132,7 +132,7 @@ function createEngine(db, clients, cfg, log) {
       onUndo(wf, 'Cancel care episode', 'virtual-ward', 'GraphQL', () => gql(Q.cancelEpisode, { id: ep.id }, cid));
 
       await step(wf, 'Activate home monitoring', 'telemetry-hub', 'gRPC', () => hub('UpsertMonitoringProfile', {
-        patientId, episodeId: ep.id, condition: i.condition, zone: i.zone, samplingSeconds: ep.carePlan.samplingSeconds,
+        patientId, insuredId: i.identifiantUnique, episodeId: ep.id, condition: i.condition, zone: i.zone, samplingSeconds: ep.carePlan.samplingSeconds,
         rules: ep.carePlan.monitoringRules.map(toRule) }, cid), { detail: (o) => `${o.ruleCount} rules` });
       onUndo(wf, 'Stop home monitoring', 'telemetry-hub', 'gRPC', () => hub('DeactivateMonitoringProfile', { patientId }, cid));
 
@@ -189,6 +189,8 @@ function createEngine(db, clients, cfg, log) {
       // Correlate: an alert joins an open case of the same rule, or of the same or higher severity,
       // so one deterioration does not book several urgent visits. A more severe alert escalates.
       const RANK = { WATCH: 1, URGENT: 2, CRITICAL: 3 };
+      await step(wf, 'Receive alert', 'telemetry-hub', 'gRPC', async () => a,
+        { attempts: 1, detail: () => `${a.severity} ${a.ruleId}: ${a.observedValue} (SubscribeAlerts stream)` });
       const { escalations: open } = await step(wf, 'Look for an open case to join', 'virtual-ward', 'GraphQL',
         () => gql(Q.openCases, { p: a.patientId }, cid), { detail: (o) => `${o.escalations.length} open` });
       const match = open.find((c) => c.ruleId === a.ruleId) || open.find((c) => RANK[c.severity] >= RANK[a.severity]);

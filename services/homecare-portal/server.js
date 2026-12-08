@@ -78,6 +78,29 @@ function notify(patientId, audience, kind, text) {
   db.prepare('INSERT INTO notifications VALUES (?,?,?,?,?,?,?)').run(...Object.values(n));
   return bool(n, 'read');
 }
+// ---------- access control ----------
+// The gateway verifies the Keycloak token and forwards its claims in x-jwt-payload (it always
+// overwrites that header). No header = internal call from the orchestrator on the private network.
+const STAFF = ['NURSE', 'PHYSICIAN', 'ADMIN'];
+function caller(req) {
+  const raw = req.get('x-jwt-payload');
+  if (!raw) return { internal: true, staff: true, admin: true };
+  const c = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
+  const roles = c.realm_access?.roles || [];
+  return { roles, staff: roles.some((x) => STAFF.includes(x)), admin: roles.includes('ADMIN'),
+    insuredId: c.insuredId || null, user: c.preferred_username };
+}
+const forbidden = (msg) => new HttpError(403, 'FORBIDDEN', msg);
+const requireStaff = (req) => { if (!req.who.staff) throw forbidden('Reserved to the care team'); };
+const requireAdmin = (req) => { if (!req.who.admin) throw forbidden('Reserved to the ward administrator'); };
+// Care team: every record. Patient: only records opened under their own CNAM insured ID.
+function ownPatient(req, pid) {
+  const p = patientOr404(pid);
+  if (!req.who.staff && p.identifiantUnique !== req.who.insuredId) throw forbidden('This record belongs to another patient');
+  return p;
+}
+const ownIds = (req) => all('SELECT patientId FROM patients WHERE identifiantUnique = ?', req.who.insuredId).map((x) => x.patientId);
+
 const VISIT_FLOW = { REQUESTED: ['CONFIRMED', 'CANCELLED'], CONFIRMED: ['DONE', 'CANCELLED', 'MISSED'] };
 const SUPPLY_FLOW = { REQUESTED: ['APPROVED', 'CANCELLED'], APPROVED: ['DELIVERED', 'CANCELLED'] };
 
@@ -92,18 +115,25 @@ app.use((req, res, next) => {
 app.get('/health', (req, res) => res.json({ status: 'UP' }));
 app.get('/api/v1/openapi.yaml', (req, res) => res.type('text/yaml').send(fs.readFileSync(SPEC, 'utf8')));
 app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(YAML.parse(fs.readFileSync(SPEC, 'utf8'))));
-app.use(OpenApiValidator.middleware({ apiSpec: SPEC, validateRequests: true, validateResponses: false }));
+app.use(OpenApiValidator.middleware({ apiSpec: SPEC, validateRequests: true, validateResponses: false, validateSecurity: false }));
 
 const r = express.Router();
+r.use((req, res, next) => {
+  try { req.who = caller(req); } catch { return res.status(401).json({ code: 'BAD_IDENTITY', message: 'Unreadable identity header' }); }
+  next();
+});
 
 // Patients
 r.get('/patients', (req, res) => {
   const { zone, status } = req.query;
-  res.json(all('SELECT * FROM patients WHERE (? IS NULL OR zone = ?) AND (? IS NULL OR status = ?) ORDER BY lastName',
-    zone ?? null, zone ?? null, status ?? null, status ?? null));
+  const mine = req.who.staff ? null : (req.who.insuredId || '-'); // a patient only lists their own records
+  res.json(all(`SELECT * FROM patients WHERE (? IS NULL OR zone = ?) AND (? IS NULL OR status = ?)
+      AND (? IS NULL OR identifiantUnique = ?) ORDER BY lastName, updatedAt DESC`,
+  zone ?? null, zone ?? null, status ?? null, status ?? null, mine, mine));
 });
-r.get('/patients/:patientId', (req, res) => res.json(patientOr404(req.params.patientId)));
+r.get('/patients/:patientId', (req, res) => res.json(ownPatient(req, req.params.patientId)));
 r.put('/patients/:patientId', (req, res) => {
+  requireAdmin(req);
   const pid = req.params.patientId;
   const existing = one('SELECT * FROM patients WHERE patientId = ?', pid);
   const b = req.body;
@@ -115,28 +145,34 @@ r.put('/patients/:patientId', (req, res) => {
   res.status(existing ? 200 : 201).json(row);
 });
 r.patch('/patients/:patientId', (req, res) => {
-  patientOr404(req.params.patientId);
+  requireStaff(req); patientOr404(req.params.patientId);
   res.json(update('patients', 'patientId', req.params.patientId, { ...req.body, updatedAt: now() }));
 });
 
 // Caregivers
 r.get('/patients/:patientId/caregivers', (req, res) => {
-  patientOr404(req.params.patientId);
+  ownPatient(req, req.params.patientId);
   res.json(all('SELECT * FROM caregivers WHERE patientId = ?', req.params.patientId).map((c) => bool(c, 'notifyOnAlerts')));
 });
 r.post('/patients/:patientId/caregivers', (req, res) => {
-  patientOr404(req.params.patientId);
+  ownPatient(req, req.params.patientId);
   const c = { caregiverId: id('CG'), patientId: req.params.patientId, name: req.body.name, relation: req.body.relation,
     phone: req.body.phone, notifyOnAlerts: req.body.notifyOnAlerts === false ? 0 : 1 };
   db.prepare('INSERT INTO caregivers VALUES (?,?,?,?,?,?)').run(...Object.values(c));
   res.status(201).json(bool(c, 'notifyOnAlerts'));
 });
+const caregiverOr404 = (req) => {
+  const c = one('SELECT * FROM caregivers WHERE caregiverId = ?', req.params.caregiverId);
+  if (!c) throw notFound('Caregiver');
+  ownPatient(req, c.patientId);
+};
 r.patch('/caregivers/:caregiverId', (req, res) => {
-  if (!one('SELECT 1 FROM caregivers WHERE caregiverId = ?', req.params.caregiverId)) throw notFound('Caregiver');
+  caregiverOr404(req);
   const f = { ...req.body }; if ('notifyOnAlerts' in f) f.notifyOnAlerts = f.notifyOnAlerts ? 1 : 0;
   res.json(bool(update('caregivers', 'caregiverId', req.params.caregiverId, f), 'notifyOnAlerts'));
 });
 r.delete('/caregivers/:caregiverId', (req, res) => {
+  caregiverOr404(req);
   if (!db.prepare('DELETE FROM caregivers WHERE caregiverId = ?').run(req.params.caregiverId).changes) throw notFound('Caregiver');
   res.status(204).end();
 });
@@ -152,6 +188,7 @@ r.get('/visit-slots', (req, res) => {
   res.json(rows.map((s) => bool(s, 'available')));
 });
 r.post('/visit-slots', (req, res) => {
+  requireAdmin(req);
   const b = req.body;
   if (b.endAt <= b.startAt) throw new HttpError(422, 'INVALID_PERIOD', 'endAt must be after startAt');
   const s = { slotId: id('SLOT'), staffId: b.staffId, zone: b.zone, type: b.type, startAt: b.startAt, endAt: b.endAt, available: 1 };
@@ -159,6 +196,7 @@ r.post('/visit-slots', (req, res) => {
   res.status(201).json(bool(s, 'available'));
 });
 r.delete('/visit-slots/:slotId', (req, res) => {
+  requireAdmin(req);
   const s = one('SELECT * FROM slots WHERE slotId = ?', req.params.slotId);
   if (!s) throw notFound('Slot');
   if (!s.available) throw new HttpError(409, 'SLOT_BOOKED', 'A booked slot cannot be withdrawn');
@@ -180,10 +218,13 @@ const releaseSlot = (slotId) => slotId && db.prepare('UPDATE slots SET available
 
 r.get('/visits', (req, res) => {
   const q = req.query;
-  res.json(all(`SELECT * FROM visits WHERE (? IS NULL OR patientId = ?) AND (? IS NULL OR staffId = ?)
+  const mine = req.who.staff ? null : ownIds(req); // a patient only sees visits on their own records
+  if (mine && q.patientId && !mine.includes(q.patientId)) throw forbidden('This record belongs to another patient');
+  const rows = all(`SELECT * FROM visits WHERE (? IS NULL OR patientId = ?) AND (? IS NULL OR staffId = ?)
       AND (? IS NULL OR substr(scheduledAt, 1, 10) = ?) AND (? IS NULL OR status = ?) ORDER BY scheduledAt`,
   q.patientId ?? null, q.patientId ?? null, q.staffId ?? null, q.staffId ?? null, q.date ?? null, q.date ?? null,
-  q.status ?? null, q.status ?? null));
+  q.status ?? null, q.status ?? null);
+  res.json(mine ? rows.filter((v) => mine.includes(v.patientId)) : rows);
 });
 r.post('/visits', (req, res) => {
   const key = req.get('Idempotency-Key');
@@ -192,7 +233,8 @@ r.post('/visits', (req, res) => {
     if (prev) return res.status(prev.status).set('Idempotent-Replay', 'true').json(JSON.parse(prev.body));
   }
   const b = req.body;
-  const p = patientOr404(b.patientId);
+  const p = ownPatient(req, b.patientId);
+  if (!req.who.staff && b.priority === 'URGENT') throw forbidden('Urgent visits are booked by the care team');
   if (p.status !== 'ACTIVE') throw new HttpError(422, 'PATIENT_INACTIVE', 'Patient is not active in the virtual ward');
   let slot = null; let staffId = b.staffId; let scheduledAt = b.scheduledAt || now();
   if (b.type === 'TELECONSULTATION') {
@@ -226,39 +268,50 @@ function changeVisit(v, { status, slotId, notes }) {
   if (notes !== undefined) f.notes = notes;
   return update('visits', 'visitId', v.visitId, f);
 }
-r.get('/visits/:visitId', (req, res) => res.json(visitOr404(req.params.visitId)));
-r.patch('/visits/:visitId', (req, res) => res.json(changeVisit(visitOr404(req.params.visitId), req.body)));
-r.delete('/visits/:visitId', (req, res) => { changeVisit(visitOr404(req.params.visitId), { status: 'CANCELLED' }); res.status(204).end(); });
+const ownVisit = (req) => { const v = visitOr404(req.params.visitId); ownPatient(req, v.patientId); return v; };
+r.get('/visits/:visitId', (req, res) => res.json(ownVisit(req)));
+r.patch('/visits/:visitId', (req, res) => {
+  const v = ownVisit(req);
+  if (!req.who.staff && req.body.status && req.body.status !== 'CANCELLED') throw forbidden('A patient can only cancel or move a visit');
+  res.json(changeVisit(v, req.body));
+});
+r.delete('/visits/:visitId', (req, res) => { changeVisit(ownVisit(req), { status: 'CANCELLED' }); res.status(204).end(); });
 
 // Symptom check-ins
 r.get('/patients/:patientId/symptom-reports', (req, res) => {
-  patientOr404(req.params.patientId);
+  ownPatient(req, req.params.patientId);
   res.json(all('SELECT * FROM symptom_reports WHERE patientId = ? ORDER BY createdAt DESC', req.params.patientId));
 });
 r.post('/patients/:patientId/symptom-reports', (req, res) => {
-  patientOr404(req.params.patientId);
+  ownPatient(req, req.params.patientId);
   const b = req.body;
   const s = { reportId: id('SYM'), patientId: req.params.patientId, date: now().slice(0, 10), breathlessness: b.breathlessness,
     swelling: b.swelling, fatigue: b.fatigue, comment: b.comment ?? null, createdAt: now() };
   db.prepare('INSERT INTO symptom_reports VALUES (?,?,?,?,?,?,?,?)').run(...Object.values(s));
   res.status(201).json(s);
 });
+const ownReport = (req) => {
+  const s = one('SELECT * FROM symptom_reports WHERE reportId = ?', req.params.reportId);
+  if (!s) throw notFound('Report');
+  ownPatient(req, s.patientId);
+};
 r.patch('/symptom-reports/:reportId', (req, res) => {
-  if (!one('SELECT 1 FROM symptom_reports WHERE reportId = ?', req.params.reportId)) throw notFound('Report');
+  ownReport(req);
   res.json(update('symptom_reports', 'reportId', req.params.reportId, req.body));
 });
 r.delete('/symptom-reports/:reportId', (req, res) => {
+  ownReport(req);
   if (!db.prepare('DELETE FROM symptom_reports WHERE reportId = ?').run(req.params.reportId).changes) throw notFound('Report');
   res.status(204).end();
 });
 
 // Supply requests
 r.get('/patients/:patientId/supply-requests', (req, res) => {
-  patientOr404(req.params.patientId);
+  ownPatient(req, req.params.patientId);
   res.json(all('SELECT * FROM supply_requests WHERE patientId = ? ORDER BY createdAt DESC', req.params.patientId));
 });
 r.post('/patients/:patientId/supply-requests', (req, res) => {
-  patientOr404(req.params.patientId);
+  ownPatient(req, req.params.patientId);
   const s = { requestId: id('SUP'), patientId: req.params.patientId, item: req.body.item, quantity: req.body.quantity,
     status: 'REQUESTED', note: req.body.note ?? null, createdAt: now() };
   db.prepare('INSERT INTO supply_requests VALUES (?,?,?,?,?,?,?)').run(...Object.values(s));
@@ -267,11 +320,14 @@ r.post('/patients/:patientId/supply-requests', (req, res) => {
 const supplyOr404 = (rid) => one('SELECT * FROM supply_requests WHERE requestId = ?', rid) || (() => { throw notFound('Request'); })();
 r.patch('/supply-requests/:requestId', (req, res) => {
   const s = supplyOr404(req.params.requestId);
+  ownPatient(req, s.patientId);
+  if (!req.who.staff && req.body.status !== 'CANCELLED') throw forbidden('Supplies are approved and delivered by the care team');
   if (!(SUPPLY_FLOW[s.status] || []).includes(req.body.status)) throw new HttpError(409, 'INVALID_TRANSITION', `${s.status} -> ${req.body.status} is not allowed`);
   res.json(update('supply_requests', 'requestId', s.requestId, { status: req.body.status }));
 });
 r.delete('/supply-requests/:requestId', (req, res) => {
   const s = supplyOr404(req.params.requestId);
+  ownPatient(req, s.patientId);
   if (s.status !== 'REQUESTED') throw new HttpError(409, 'INVALID_TRANSITION', 'Only a pending request can be withdrawn');
   db.prepare('DELETE FROM supply_requests WHERE requestId = ?').run(s.requestId);
   res.status(204).end();
@@ -279,15 +335,17 @@ r.delete('/supply-requests/:requestId', (req, res) => {
 
 // Inbox
 r.get('/patients/:patientId/notifications', (req, res) => {
-  patientOr404(req.params.patientId);
+  ownPatient(req, req.params.patientId);
   res.json(all('SELECT * FROM notifications WHERE patientId = ? ORDER BY createdAt DESC', req.params.patientId).map((n) => bool(n, 'read')));
 });
 r.post('/patients/:patientId/notifications', (req, res) => {
-  patientOr404(req.params.patientId);
+  requireStaff(req); patientOr404(req.params.patientId);
   res.status(201).json(notify(req.params.patientId, req.body.audience, req.body.kind, req.body.text));
 });
 r.patch('/notifications/:notificationId', (req, res) => {
-  if (!one('SELECT 1 FROM notifications WHERE notificationId = ?', req.params.notificationId)) throw notFound('Notification');
+  const n = one('SELECT * FROM notifications WHERE notificationId = ?', req.params.notificationId);
+  if (!n) throw notFound('Notification');
+  ownPatient(req, n.patientId);
   res.json(bool(update('notifications', 'notificationId', req.params.notificationId, { read: req.body.read ? 1 : 0 }), 'read'));
 });
 

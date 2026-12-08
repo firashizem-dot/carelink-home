@@ -2,6 +2,7 @@
 //   node scripts/e2e.mjs            (gateway on localhost:8080, devices on localhost:9090)
 //   node scripts/e2e.mjs --chaos    (also E2E-3 and E2E-7: stops/starts containers with docker compose)
 // Env: BASE_URL, DEVICE_TARGET, TIME_SCALE (must match the hub, default 2880), STOP_CMD/START_CMD for --chaos.
+// Every call carries a Keycloak token obtained through the gateway (demo users of keycloak/realm-homeward.json).
 import { createRequire } from 'node:module';
 import { execSync } from 'node:child_process';
 const require = createRequire(import.meta.url);
@@ -20,10 +21,20 @@ const def = protoLoader.loadSync(new URL('../contracts/proto/telemetry.proto', i
 const hub = new (grpc.loadPackageDefinition(def).homeward.telemetry.v1.TelemetryHub)(DEVICES, grpc.credentials.createInsecure());
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function http(method, path, body) {
-  const r = await fetch(BASE + path, { method, headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body) });
+async function login(username, password) { // direct grant on the public client, like the web client's sign-in form
+  const r = await fetch(`${BASE}/auth/realms/homeward/protocol/openid-connect/token`, { method: 'POST',
+    body: new URLSearchParams({ grant_type: 'password', client_id: 'homeward-web', username, password }) });
+  if (!r.ok) throw new Error(`login ${username}: HTTP ${r.status}`);
+  return (await r.json()).access_token;
+}
+const ADMIN = await login('admin.ward', 'admin123');
+async function http(method, path, body, token = ADMIN, extra = {}) {
+  const headers = { 'content-type': 'application/json', ...extra };
+  if (token) headers.authorization = `Bearer ${token}`;
+  const r = await fetch(BASE + path, { method, headers, body: body && JSON.stringify(body) });
   const t = await r.text();
-  return { status: r.status, body: t ? JSON.parse(t) : null };
+  let parsed = null; try { parsed = t ? JSON.parse(t) : null; } catch { parsed = t; }
+  return { status: r.status, body: parsed };
 }
 async function gql(query, variables = {}) { return (await http('POST', '/graphql', { query, variables })).body.data; }
 async function waitFor(fn, ms = 30000) {
@@ -144,6 +155,28 @@ if (CHAOS) {
     } finally { start('legacy-bridge'); }
   });
 }
+
+await test('E2E-9', 'access rules: tokens, roles and own-record checks', async () => {
+  const pat = await login('patient.bensalah', 'patient123');
+  const nurse = await login('nurse.hamdi', 'nurse123');
+  const other = (await http('GET', '/api/v1/patients')).body.find((p) => p.identifiantUnique !== '1000000001');
+  const own = (await http('GET', '/api/v1/patients', null, pat)).body;
+  const forged = Buffer.from(JSON.stringify({ realm_access: { roles: ['ADMIN'] } })).toString('base64url');
+  const checks = [
+    ['no token -> 401', (await http('GET', '/api/v1/patients', null, null)).status === 401],
+    ['patient lists only own records', own.length > 0 && own.every((p) => p.identifiantUnique === '1000000001')],
+    ["patient -> another patient's record 403", (await http('GET', `/api/v1/patients/${other.patientId}`, null, pat)).status === 403],
+    ['patient -> forged admin header still 403', (await http('GET', `/api/v1/patients/${other.patientId}`, null, pat, { 'x-jwt-payload': forged })).status === 403],
+    ['patient -> ward board (GraphQL) 403', (await http('POST', '/graphql', { query: '{ wardStats { activeEpisodes } }' }, pat)).status === 403],
+    ['patient -> workflows 403', (await http('GET', '/orchestrator/v1/workflows', null, pat)).status === 403],
+    ['nurse -> ward board 200', (await http('POST', '/graphql', { query: '{ wardStats { activeEpisodes } }' }, nurse)).status === 200],
+    ['nurse -> admissions 403', (await http('POST', '/orchestrator/v1/admissions', {}, nurse)).status === 403],
+    ['patient -> urgent visit 403', (await http('POST', '/api/v1/visits', { patientId: own[0].patientId, type: 'TELECONSULTATION', staffId: 'PHY-01', priority: 'URGENT' }, pat)).status === 403],
+  ];
+  const bad = checks.filter(([, ok]) => !ok).map(([n]) => n);
+  assert(!bad.length, bad.join(', '));
+  return `${checks.length} checks`;
+});
 
 const failed = results.filter(([, ok]) => !ok).length;
 console.log(`\n${results.length - failed}/${results.length} scenarios passed${CHAOS ? '' : ' (run with --chaos for E2E-3 and E2E-7)'}`);

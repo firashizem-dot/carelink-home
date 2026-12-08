@@ -103,6 +103,32 @@ function ingest(r) {
   return { ok: true, alerts: evaluate(p, reading) };
 }
 
+// ---------- access control ----------
+// Browser calls arrive through the gateway, which verified the Keycloak token and forwards its claims
+// in x-jwt-payload. No header = internal call (orchestrator on the private network, or a device kit:
+// the gateway only lets devices call StreamReadings and DeviceSession).
+const STAFF = ['NURSE', 'PHYSICIAN', 'ADMIN'];
+function caller(call) {
+  const raw = call.metadata.get('x-jwt-payload')[0];
+  if (!raw) return { internal: true };
+  const c = JSON.parse(Buffer.from(String(raw), 'base64url').toString('utf8'));
+  const roles = c.realm_access?.roles || [];
+  return { roles, staff: roles.some((x) => STAFF.includes(x)), admin: roles.includes('ADMIN'), insuredId: c.insuredId };
+}
+const DENIED = (details) => ({ code: grpc.status.PERMISSION_DENIED, details });
+// Returns an error for the call, or null when allowed.
+function check(call, need, patientId) {
+  let who;
+  try { who = caller(call); } catch { return { code: grpc.status.UNAUTHENTICATED, details: 'unreadable identity' }; }
+  if (who.internal || who.admin) return null;
+  if (need === 'admin') return DENIED('reserved to the ward administrator');
+  if (who.staff) return null;
+  if (need === 'staff') return DENIED('reserved to the care team');
+  const p = profiles.get(patientId); // need === 'own': a patient reads only their own vitals
+  return p && p.insuredId && p.insuredId === who.insuredId ? null : DENIED('these vitals belong to another patient');
+}
+const refuse = (call, err) => { call.emit('error', err); };
+
 const unregisterOnClose = (call, fn) => { call.on('cancelled', fn); call.on('close', fn); call.on('error', fn); };
 const cid = (call) => (call.metadata.get('x-correlation-id')[0] || '-');
 
@@ -131,12 +157,16 @@ const impl = {
   },
   WatchVitals(call) {
     const pid = call.request.patientId;
+    const err = check(call, 'own', pid);
+    if (err) return refuse(call, err);
     if (!watchers.has(pid)) watchers.set(pid, new Set());
     watchers.get(pid).add(call);
     (latest.get(pid) || new Map()).forEach((r) => call.write(r));
     unregisterOnClose(call, () => watchers.get(pid) && watchers.get(pid).delete(call));
   },
   SubscribeAlerts(call) {
+    const err = check(call, 'staff');
+    if (err) return refuse(call, err);
     const sub = { call, f: call.request };
     if (sub.f.includeUnacknowledged) {
       db.prepare("SELECT * FROM alerts WHERE status = 'NEW' ORDER BY raisedAtMs").all().map(toAlert)
@@ -148,8 +178,11 @@ const impl = {
   },
   UpsertMonitoringProfile(call, cb) {
     const p = call.request;
+    const denied = check(call, 'admin');
+    if (denied) return cb(denied);
     if (!p.patientId || !p.rules.length) return cb({ code: grpc.status.INVALID_ARGUMENT, details: 'patient_id and at least one rule are required' });
     const prev = profiles.get(p.patientId);
+    if (!p.insuredId && prev) p.insuredId = prev.insuredId; // an intensified profile keeps the owner
     profiles.set(p.patientId, p);
     db.prepare('INSERT OR REPLACE INTO profiles VALUES (?,?,1,?)').run(p.patientId, JSON.stringify(p), new Date().toISOString());
     const session = sessions.get(p.patientId);
@@ -160,6 +193,8 @@ const impl = {
     cb(null, { patientId: p.patientId, active: true, ruleCount: p.rules.length, message: prev ? 'replaced' : 'created' });
   },
   DeactivateMonitoringProfile(call, cb) {
+    const denied = check(call, 'admin');
+    if (denied) return cb(denied);
     const pid = call.request.patientId;
     const had = profiles.delete(pid);
     db.prepare('UPDATE profiles SET active = 0, updatedAt = ? WHERE patientId = ?').run(new Date().toISOString(), pid);
@@ -167,6 +202,8 @@ const impl = {
     cb(null, { patientId: pid, active: false, ruleCount: 0, message: had ? 'deactivated' : 'no active profile' });
   },
   AcknowledgeAlert(call, cb) {
+    const denied = check(call, 'staff');
+    if (denied) return cb(denied);
     const { alertId, caseId, actor, handled } = call.request;
     const a = db.prepare('SELECT * FROM alerts WHERE alertId = ?').get(alertId);
     if (!a) return cb({ code: grpc.status.NOT_FOUND, details: `alert ${alertId} not found` });
@@ -177,6 +214,8 @@ const impl = {
   },
   GetLatestReadings(call, cb) {
     const pid = call.request.patientId;
+    const denied = check(call, 'own', pid);
+    if (denied) return cb(denied);
     cb(null, { patientId: pid, latest: [...(latest.get(pid) || new Map()).values()], lastSeenMs: lastSeenWall.get(pid) || 0 });
   },
 };

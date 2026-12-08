@@ -115,6 +115,20 @@ The admission crosses SOAP → SOAP → SOAP → REST → GraphQL → gRPC → R
   - correlation, so a repeated alert joins the open case instead of booking another visit (`E2E-8`).
 - **The protocol is data:** the escalation actions per severity are stored in the patient's care plan (S3), read at run time and mapped to protocol calls. Changing a protocol needs no code change. The three branches are tested: WATCH asks for a check-in (`E2E-6`), URGENT checks coverage and books a visit (`E2E-4`), CRITICAL requests a bed and a teleconsultation now (`E2E-5`).
 - **Graceful degradation:** if the legacy system is down, the urgent visit is still booked and the case is flagged "coverage to regularize" (`E2E-7`). Patient safety comes before administration.
+- **Same shape as the reference project's intervention workflow** (a validated project): the step log reads the same way, one line per service call with its protocol, status and duration.
+
+| Reference workflow | HomeWard WF-2 | Protocol |
+| --- | --- | --- |
+| Receive the alert | Receive alert (SubscribeAlerts stream) | gRPC |
+| Merge alerts of the same patient | Look for an open case; attach if same rule or same/higher severity | GraphQL |
+| Patient record | Load care protocol; read patient profile | GraphQL, REST |
+| Check CNAM rights | Check prior authorization; amendment for the urgent act | SOAP |
+| Ambulance (critical) / urgent appointment (high) | Bed request + teleconsultation now (CRITICAL) / urgent nurse visit (URGENT) / check-in request (WATCH) | SOAP, REST |
+| Sync the dashboard | Open the escalation case on the ward board (pushed to open boards) | GraphQL |
+| Acknowledge the alert | Acknowledge alert; intensify monitoring | gRPC |
+| An emergency is never blocked by insurance | Same rule: legacy down → visit booked, case flagged | n/a |
+
+  Differences are on purpose: our protocol per severity is data in the care plan (not code), and correlation is persisted in the cases (not an in-memory time window), so it survives a restart.
 
 ### Cross-cutting rules
 
@@ -139,12 +153,17 @@ The admission crosses SOAP → SOAP → SOAP → REST → GraphQL → gRPC → R
 | Protocol-aware routing | `/api` REST, `/soap` SOAP, `/graphql` GraphQL (including long-lived SSE), `/orchestrator` API, `/homeward.telemetry.v1.TelemetryHub/` gRPC, `/` web files |
 | Traceability | `x-request-id` generated and logged in a JSON access log with the gRPC status |
 | Long-lived streams | Stream idle timeout disabled; route timeout 0 on streaming routes |
+| Authentication | `jwt_authn` checks the Keycloak access token on every protected route: signature with the realm's public keys (fetched from Keycloak and cached), issuer and expiry. Missing or invalid token → 401 |
+| Authorization by role | `rbac` rules per route read the token's roles: `/graphql` care team; `/soap` and `/orchestrator` administrator; `/api` and gRPC-Web any role. Wrong role → 403 |
+| Identity for the services | The verified claims are forwarded in `x-jwt-payload`. The gateway always overwrites that header, and removes it on public routes, so a browser cannot forge an identity (`E2E-9`) |
+| Device port | Port 9090 only routes `StreamReadings` and `DeviceSession`; every other hub method is closed to device kits |
 
 **Interpretation (stated in the plan, A4):** "centralizing access" applies to outside traffic. Orchestrator-to-service calls stay on the private network, the usual split between outside traffic and internal service-to-service traffic. To route them through the gateway too, point the orchestrator's URLs at the gateway.
 
 **Rejected:**
 - A code-based gateway, which would need a custom bridge for browser streaming.
 - Two gateways (HTTP plus a separate gRPC-Web proxy); the CDC asks for one gateway.
+- Checking tokens in every service only: each service would need the keys and the same code. Authentication is a cross-cutting concern, so it sits once at the entry point; the services keep only the business rule "a patient sees their own records" (defence in depth, as in the reference project's gateway with identity headers).
 
 ## 6. The single web client (R3, R7.2)
 
@@ -155,7 +174,9 @@ The admission crosses SOAP → SOAP → SOAP → REST → GraphQL → gRPC → R
   - SOAP: the coverage desk builds the envelope and WS-Security header by hand, and shows the raw XML for teaching;
   - gRPC-Web: live vitals, the alert feed, and "mark handled".
 - **Composite actions go through the orchestrator:** admission and the workflow monitor.
-- **No framework and no build step:** one HTML page, two ES modules (`app.js` for the screens, `grpc-web.js` for gRPC-Web framing) and protobufjs. The CDC asks for a web client, not a framework; this keeps the code small and readable.
+- **Sign-in:** the client posts the credentials to Keycloak's token endpoint through the gateway (`/auth`, same origin), keeps the tokens in `sessionStorage`, refreshes the access token before it expires and signs out at Keycloak. Every call (fetch, gRPC-Web, the GraphQL subscription read with `fetch`) carries `Authorization: Bearer`. The role in the token decides the menus; the gateway and the services enforce it again, so hiding a menu is not the security.
+- **Design:** a light dashboard (white rounded cards, blue accent, big numbers with bar sparklines) and a navy "vital" card for the patient's live readings, inspired by the two reference designs.
+- **No framework and no build step:** one HTML page, three ES modules (`app.js` for the screens, `auth.js` for sign-in, `grpc-web.js` for gRPC-Web framing) and protobufjs. The CDC asks for a web client, not a framework; this keeps the code small and readable.
 - **Every panel names the protocol it uses,** so the demo shows the architecture.
 
 ## 7. Data and identifiers
@@ -177,13 +198,17 @@ The admission crosses SOAP → SOAP → SOAP → REST → GraphQL → gRPC → R
 | Network | Services on an internal network; one public entry point | TLS termination at the gateway |
 | Legacy (SOAP) | WS-Security UsernameToken; read and write accounts; typed refusal faults | Signed or encrypted XML (XML-DSig) |
 | Certified documents | HMAC-SHA256 signature verified by the orchestrator | PKI certificates |
-| Users | A role switcher in the client (demo) | OpenID Connect (for example Keycloak) and JWT validation at the gateway |
+| Users | Keycloak (OpenID Connect) with roles PATIENT, NURSE, PHYSICIAN, ADMIN; signed access tokens (15 min) and refresh | Authorization code flow with PKCE instead of the direct grant; MFA |
+| Gateway | JWT validation and role rules per route; identity forwarded in a header the gateway controls | Rate limiting |
+| Services | REST and gRPC hub: a patient only reaches records and vitals under their own CNAM insured ID (403 / PERMISSION_DENIED); some writes reserved to the care team or the administrator | Finer rules in GraphQL (for example nurse vs physician mutations) |
+| Device kits | Port 9090 limited to the two reading methods | Mutual TLS per kit |
 | Privacy | Synthetic data only | n/a |
 
 ## 9. Containers and deployment (R8)
 
 - **One Dockerfile per component we build:** 5 services, gateway, web client and simulator (8 Dockerfiles). The images start from small official bases: `node:22-alpine` running as the non-root `node` user, Nginx, Envoy, and `python:3.12-slim`.
-- **docker-compose** starts everything in order using health checks (`depends_on: service_healthy`).
+- **Keycloak** runs from its official image (`quay.io/keycloak/keycloak:26.0.7`) on the internal network; the realm (roles, client, demo users) is imported at start from `keycloak/realm-homeward.json`, so the setup is versioned with the code.
+- **docker-compose** starts everything in order using health checks (`depends_on: service_healthy`); the gateway waits for Keycloak.
 - **Two networks:** `edge` (gateway and simulator) and `backend` (internal).
 - **One named volume per database.**
 - **The simulator** runs on demand (compose profile `demo`, started with `docker compose run`). It sits on the edge network only, so it must go through the gateway.
@@ -205,7 +230,7 @@ Heterogeneity is still demonstrated: a Python device kit, a browser client and a
 | R1 interoperable connected-hospital and home platform | Virtual ward (hospital-at-home) | demo, `E2E-1`…`E2E-8` |
 | R2 ≥4 services, one per protocol | S1 SOAP, S2 REST, S3 GraphQL, S4 gRPC | `services/` |
 | R3 single web client | `web/` | screens for patients, practitioners (nurse, physician) and administrators |
-| R4 practitioners, patients, administrators | role switcher: patient, nurse, physician, administrator | UI |
+| R4 practitioners, patients, administrators | Keycloak roles PATIENT, NURSE, PHYSICIAN, ADMIN; one menu per role | `E2E-9`, test guide Part A |
 | R5.1–R5.4 protocol roles | sections 2.1–2.4 above | contracts + tests |
 | R6 orchestrated business process | WF-1 saga, WF-2 escalation | `E2E-1`…`E2E-8` |
 | R7.1 API gateway | Envoy, only published ports | `gateway/envoy.yaml`, compose |
@@ -216,7 +241,7 @@ Heterogeneity is still demonstrated: a Python device kit, a browser client and a
 ## 12. Known limitations
 
 - Readings are kept in memory in the hub (profiles and alerts are persisted); a time-series database is out of scope.
-- No real authentication (see section 8); the role switcher is for the demo only.
+- Sign-in uses the direct grant (the app's own form, as in the reference project); production would use the authorization code flow with PKCE, which the Keycloak client already allows.
 - No query depth or complexity limit on GraphQL yet (planned in the design); a Yoga plugin would add one.
 - No circuit breaker: timeouts and limited retries cover the demo, and the plan lists a breaker per service as a SHOULD.
 - If the orchestrator crashes in the middle of an admission, the admission is marked FAILED but its compensations are not replayed (the undo list is kept in memory), so an administrator must clean up. Escalations are safe to re-run: the alert stays unacknowledged and is replayed, and the visit and case calls are idempotent per alert.

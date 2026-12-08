@@ -5,8 +5,14 @@
 const SERVICE = 'homeward.telemetry.v1.TelemetryHub';
 let root = null;
 let base = '';
+let token = () => null;
+let onUnauthorized = () => {};
 
-export function init(protoRoot, baseUrl = '') { root = protoRoot; base = baseUrl; }
+export function init(protoRoot, { baseUrl = '', getToken, unauthorized } = {}) {
+  root = protoRoot; base = baseUrl;
+  if (getToken) token = getToken;
+  if (unauthorized) onUnauthorized = unauthorized;
+}
 
 const frame = (bytes) => {
   const out = new Uint8Array(5 + bytes.length);
@@ -26,11 +32,15 @@ export async function call(method, requestType, responseType, payload, { onMessa
   const Res = root.lookupType(`homeward.telemetry.v1.${responseType}`);
   const res = await fetch(`${base}/${SERVICE}/${method}`, {
     method: 'POST', signal,
-    headers: { 'content-type': 'application/grpc-web+proto', 'x-grpc-web': '1', 'x-user-agent': 'homeward-web/1.0' },
+    headers: { 'content-type': 'application/grpc-web+proto', 'x-grpc-web': '1', 'x-user-agent': 'homeward-web/1.0',
+      ...(token() ? { authorization: `Bearer ${token()}` } : {}) },
     body: frame(Req.encode(Req.fromObject(payload)).finish()),
   });
+  if (res.status === 401) { onUnauthorized(); throw new Error('Session expired: please sign in again'); }
+  if (res.status === 403) throw new Error('Access denied by the gateway');
   if (!res.ok) throw new Error(`gateway HTTP ${res.status}`);
   const status = res.headers.get('grpc-status'); // trailers-only error responses
+  if (status === '16') { onUnauthorized(); throw new Error('Session expired: please sign in again'); }
   if (status && status !== '0') throw new Error(decodeURIComponent(res.headers.get('grpc-message') || `gRPC status ${status}`));
   const reader = res.body.getReader();
   const messages = [];

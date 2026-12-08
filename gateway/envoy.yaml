@@ -1,7 +1,12 @@
 # HomeWard API gateway (Envoy) - the single entry point for all outside traffic (CDC Part B).
-#   :8080  browser traffic: static web client, REST, SOAP, GraphQL, orchestrator API,
+#   :8080  browser traffic: static web client, Keycloak (/auth), REST, SOAP, GraphQL, orchestrator API,
 #          and gRPC-Web (translated to native gRPC by the grpc_web filter).
-#   :9090  native gRPC over HTTP/2 for the home device kits (client and bidirectional streaming).
+#   :9090  native gRPC over HTTP/2 for the home device kits (only StreamReadings and DeviceSession).
+# Security (same split as a Spring Cloud Gateway resource server):
+#   - authentication at the gateway: jwt_authn checks the Keycloak access token (signature with the
+#     realm's public keys, issuer, expiry) and forwards its claims to the service in x-jwt-payload;
+#   - coarse authorization at the gateway: the rbac filter checks the role per route;
+#   - fine-grained authorization in the services: a patient only reaches their own records.
 # Services are only reachable on the private Docker network; nothing else publishes a port.
 # Envoy adds an x-request-id to every request (correlation in the access log and the services).
 admin:
@@ -18,6 +23,8 @@ static_resources:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 stat_prefix: edge_http
                 codec_type: AUTO
+                normalize_path: true      # route matching and security see the same path as the services
+                merge_slashes: true
                 generate_request_id: true
                 stream_idle_timeout: 0s   # alert feeds, live vitals and GraphQL subscriptions are long-lived
                 access_log:
@@ -33,19 +40,79 @@ static_resources:
                     - name: homeward
                       domains: ["*"]
                       routes:
+                        # --- public: sign-in (Keycloak), API documentation, WSDL, the web client itself
+                        - match: { prefix: "/auth/" }
+                          route: { cluster: keycloak, timeout: 15s }
+                          request_headers_to_remove: [x-jwt-payload]
+                          typed_per_filter_config: &public   # defined once, reused below
+                            envoy.filters.http.jwt_authn: { "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.PerRouteConfig, disabled: true }
+                        - match: { prefix: "/api/docs", headers: [{ name: ":method", string_match: { exact: GET } }] }
+                          route: { cluster: homecare_portal, timeout: 15s }
+                          request_headers_to_remove: [x-jwt-payload]
+                          typed_per_filter_config: *public
+                        - match: { path: "/api/v1/openapi.yaml", headers: [{ name: ":method", string_match: { exact: GET } }] }
+                          route: { cluster: homecare_portal, timeout: 15s }
+                          request_headers_to_remove: [x-jwt-payload]
+                          typed_per_filter_config: *public
+                        - match: { prefix: "/soap/legacy", query_parameters: [{ name: wsdl, present_match: true }], headers: [{ name: ":method", string_match: { exact: GET } }] }
+                          route: { cluster: legacy_bridge, timeout: 15s }
+                          request_headers_to_remove: [x-jwt-payload]
+                          typed_per_filter_config: *public
+                        # --- signed in: any role (the service then limits a patient to their own data)
                         - match: { prefix: "/homeward.telemetry.v1.TelemetryHub/" }   # gRPC-Web from the browser
                           route: { cluster: telemetry_hub, timeout: 0s }
+                          typed_per_filter_config: &any_role   # defined once, reused below
+                            envoy.filters.http.jwt_authn: { "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.PerRouteConfig, requirement_name: signed_in }
+                            envoy.filters.http.rbac:
+                              "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+                              rbac: { rules: { policies: { any_role: { permissions: [{ any: true }], principals: [&patient { metadata: { filter: envoy.filters.http.jwt_authn, path: [{ key: jwt_payload }, { key: realm_access }, { key: roles }], value: { list_match: { one_of: { string_match: { exact: PATIENT } } } } } }, &nurse { metadata: { filter: envoy.filters.http.jwt_authn, path: [{ key: jwt_payload }, { key: realm_access }, { key: roles }], value: { list_match: { one_of: { string_match: { exact: NURSE } } } } } }, &physician { metadata: { filter: envoy.filters.http.jwt_authn, path: [{ key: jwt_payload }, { key: realm_access }, { key: roles }], value: { list_match: { one_of: { string_match: { exact: PHYSICIAN } } } } } }, &admin { metadata: { filter: envoy.filters.http.jwt_authn, path: [{ key: jwt_payload }, { key: realm_access }, { key: roles }], value: { list_match: { one_of: { string_match: { exact: ADMIN } } } } } }] } } } }
                         - match: { prefix: "/api/" }
                           route: { cluster: homecare_portal, timeout: 15s }
-                        - match: { prefix: "/soap/" }
-                          route: { cluster: legacy_bridge, timeout: 15s }
+                          typed_per_filter_config: *any_role
+                        # --- care team only
                         - match: { prefix: "/graphql" }
                           route: { cluster: virtual_ward, timeout: 0s }               # SSE subscriptions
+                          typed_per_filter_config: &care_team   # defined once, reused below
+                            envoy.filters.http.jwt_authn: { "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.PerRouteConfig, requirement_name: signed_in }
+                            envoy.filters.http.rbac:
+                              "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+                              rbac: { rules: { policies: { care_team: { permissions: [{ any: true }], principals: [*nurse, *physician, *admin] } } } }
+                        # --- ward administrator only
+                        - match: { prefix: "/soap/" }
+                          route: { cluster: legacy_bridge, timeout: 15s }
+                          typed_per_filter_config: &admin_only   # defined once, reused below
+                            envoy.filters.http.jwt_authn: { "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.PerRouteConfig, requirement_name: signed_in }
+                            envoy.filters.http.rbac:
+                              "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+                              rbac: { rules: { policies: { admin: { permissions: [{ any: true }], principals: [*admin] } } } }
                         - match: { prefix: "/orchestrator/" }
                           route: { cluster: care_orchestrator, timeout: 15s }
+                          typed_per_filter_config: *admin_only
                         - match: { prefix: "/" }
                           route: { cluster: web_client, timeout: 15s }
+                          request_headers_to_remove: [x-jwt-payload]
+                          typed_per_filter_config: *public
                 http_filters:
+                  - name: envoy.filters.http.jwt_authn
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
+                      providers:
+                        keycloak:
+                          issuer: http://localhost:8080/auth/realms/homeward     # = KC_HOSTNAME + /realms/homeward
+                          remote_jwks:
+                            http_uri: { uri: "http://keycloak:8080/auth/realms/homeward/protocol/openid-connect/certs", cluster: keycloak, timeout: 5s }
+                            cache_duration: 300s
+                            async_fetch: { fast_listener: true }
+                            retry_policy: { num_retries: 10, retry_back_off: { base_interval: 1s, max_interval: 10s } }
+                          from_headers: [{ name: Authorization, value_prefix: "Bearer " }]
+                          forward_payload_header: x-jwt-payload  # verified claims for the services (overwrites any client value)
+                          payload_in_metadata: jwt_payload       # read by the rbac filter below
+                          clock_skew_seconds: 30
+                      requirement_map:
+                        signed_in: { provider_name: keycloak }
+                  - name: envoy.filters.http.rbac
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC   # rules are set per route
                   - name: envoy.filters.http.grpc_web
                     typed_config: { "@type": type.googleapis.com/envoy.extensions.filters.http.grpc_web.v3.GrpcWeb }
                   - name: envoy.filters.http.router
@@ -71,14 +138,23 @@ static_resources:
                   virtual_hosts:
                     - name: hub
                       domains: ["*"]
-                      routes:
-                        - match: { prefix: "/homeward.telemetry.v1.TelemetryHub/" }
+                      routes:   # device kits may only send readings; every other method is closed on this port
+                        - match: { path: "/homeward.telemetry.v1.TelemetryHub/StreamReadings" }
                           route: { cluster: telemetry_hub, timeout: 0s }
+                          request_headers_to_remove: [x-jwt-payload]
+                        - match: { path: "/homeward.telemetry.v1.TelemetryHub/DeviceSession" }
+                          route: { cluster: telemetry_hub, timeout: 0s }
+                          request_headers_to_remove: [x-jwt-payload]
                 http_filters:
                   - name: envoy.filters.http.router
                     typed_config: { "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router }
 
   clusters:
+    - name: keycloak
+      type: STRICT_DNS
+      load_assignment:
+        cluster_name: keycloak
+        endpoints: [{ lb_endpoints: [{ endpoint: { address: { socket_address: { address: keycloak, port_value: 8080 } } } }] }] # keycloak
     - name: legacy_bridge
       type: STRICT_DNS
       load_assignment:
