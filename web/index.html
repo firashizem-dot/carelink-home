@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HomeWard — virtual ward</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="styles.css">
+  <script src="vendor/protobuf.min.js"></script>
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand">HomeWard <span>virtual ward</span></div>
+    <div class="who">
+      <label>Role
+        <select id="role">
+          <option value="patient">Patient / caregiver</option>
+          <option value="nurse">Nurse</option>
+          <option value="physician">Physician</option>
+          <option value="admin">Administrator</option>
+        </select>
+      </label>
+      <label id="who-wrap">As <select id="who"></select></label>
+    </div>
+  </header>
+  <nav id="tabs"></nav>
+  <main id="view"><p class="muted">Loading…</p></main>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <footer>Synthetic data only · single web client · every call goes through the API gateway · each panel names the protocol it uses</footer>
+</body>
+</html>

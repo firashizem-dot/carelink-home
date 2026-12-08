@@ -1,0 +1,338 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  HomeWard - S1 Legacy Coverage & Records Bridge (SOAP 1.1, document/literal wrapped).
+  Simulates two institutional systems behind one contract:
+    - the insurance fund (CNAM): APCI status, prior authorization (AP1-style) lifecycle;
+    - the hospital information system (HIS): certified discharge summaries, readmission.
+  Security: every call carries a WS-Security UsernameToken header (PasswordText).
+  Optional header hw:CorrelationId carries the orchestrator's workflow ID.
+  Codes are inspired by official nomenclatures (CNAM insured ID, APCI, ICD-10/CIM-10,
+  key letter + coefficient for acts, coverage rate). All data is synthetic.
+-->
+<wsdl:definitions name="LegacyBridge"
+    targetNamespace="http://homeward.tn/legacy/v1"
+    xmlns:tns="http://homeward.tn/legacy/v1"
+    xmlns:wsdl="http://schemas.xmlsoap.org/wsdl/"
+    xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"
+    xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+
+  <wsdl:types>
+    <xsd:schema targetNamespace="http://homeward.tn/legacy/v1" elementFormDefault="qualified">
+
+      <!-- ===== Shared types ===== -->
+      <xsd:simpleType name="NatureActe">
+        <xsd:restriction base="xsd:string">
+          <xsd:enumeration value="PROGRAMME"/>
+          <xsd:enumeration value="URGENT"/>
+        </xsd:restriction>
+      </xsd:simpleType>
+
+      <xsd:complexType name="Acte">
+        <xsd:sequence>
+          <xsd:element name="lettreCle" type="xsd:string"/>       <!-- e.g. AMI (nursing act), V (home visit) -->
+          <xsd:element name="coefficient" type="xsd:decimal"/>
+          <xsd:element name="quantite" type="xsd:int"/>
+          <xsd:element name="nature" type="tns:NatureActe"/>
+        </xsd:sequence>
+      </xsd:complexType>
+
+      <xsd:complexType name="ActeAccorde">
+        <xsd:sequence>
+          <xsd:element name="lettreCle" type="xsd:string"/>
+          <xsd:element name="coefficient" type="xsd:decimal"/>
+          <xsd:element name="nature" type="tns:NatureActe"/>
+          <xsd:element name="quantiteAccordee" type="xsd:int"/>
+          <xsd:element name="quantiteUtilisee" type="xsd:int"/>
+        </xsd:sequence>
+      </xsd:complexType>
+
+      <xsd:complexType name="Avenant">
+        <xsd:sequence>
+          <xsd:element name="numeroAvenant" type="xsd:string"/>
+          <xsd:element name="dateAvenant" type="xsd:dateTime"/>
+          <xsd:element name="decision" type="xsd:string"/>
+          <xsd:element name="motif" type="xsd:string"/>
+          <xsd:element name="actes" type="tns:Acte" maxOccurs="unbounded"/>
+        </xsd:sequence>
+      </xsd:complexType>
+
+      <xsd:complexType name="Assure">
+        <xsd:sequence>
+          <xsd:element name="identifiantUnique" type="xsd:string"/>
+          <xsd:element name="nom" type="xsd:string"/>
+          <xsd:element name="prenom" type="xsd:string"/>
+          <xsd:element name="dateNaissance" type="xsd:date"/>
+          <xsd:element name="qualite" type="xsd:string"/>          <!-- ASSURE | AYANT_DROIT -->
+          <xsd:element name="filiere" type="xsd:string"/>          <!-- PUBLIQUE | PRIVEE | REMBOURSEMENT -->
+        </xsd:sequence>
+      </xsd:complexType>
+
+      <xsd:complexType name="Diagnostic">
+        <xsd:sequence>
+          <xsd:element name="codeCIM10" type="xsd:string"/>
+          <xsd:element name="libelle" type="xsd:string"/>
+        </xsd:sequence>
+      </xsd:complexType>
+
+      <xsd:complexType name="Signature">
+        <xsd:sequence>
+          <xsd:element name="emetteur" type="xsd:string"/>
+          <xsd:element name="horodatage" type="xsd:dateTime"/>
+          <xsd:element name="algorithme" type="xsd:string"/>      <!-- HMAC-SHA256 over numeroSejour|identifiantUnique|dateSortie|CIM-10 codes -->
+          <xsd:element name="empreinte" type="xsd:string"/>
+        </xsd:sequence>
+      </xsd:complexType>
+
+      <xsd:complexType name="CompteRenduSortie">
+        <xsd:sequence>
+          <xsd:element name="numeroSejour" type="xsd:string"/>
+          <xsd:element name="serviceHospitalier" type="xsd:string"/>
+          <xsd:element name="dateEntree" type="xsd:date"/>
+          <xsd:element name="dateSortie" type="xsd:date"/>
+          <xsd:element name="assure" type="tns:Assure"/>
+          <xsd:element name="diagnostics" type="tns:Diagnostic" maxOccurs="unbounded"/>
+          <xsd:element name="traitementSortie" type="xsd:string" maxOccurs="unbounded"/>
+          <xsd:element name="recommandations" type="xsd:string"/>
+          <xsd:element name="signature" type="tns:Signature"/>
+        </xsd:sequence>
+      </xsd:complexType>
+
+      <!-- ===== Operation wrappers ===== -->
+      <xsd:element name="consulterStatutAPCI">
+        <xsd:complexType><xsd:sequence>
+          <xsd:element name="identifiantUnique" type="xsd:string"/>
+          <xsd:element name="codeAffection" type="xsd:string"/>   <!-- APCI-CARDIOPATHIE | APCI-INSUF-RESP | APCI-DIABETE -->
+        </xsd:sequence></xsd:complexType>
+      </xsd:element>
+      <xsd:element name="consulterStatutAPCIResponse">
+        <xsd:complexType><xsd:sequence>
+          <xsd:element name="identifiantUnique" type="xsd:string"/>
+          <xsd:element name="codeAffection" type="xsd:string"/>
+          <xsd:element name="statut" type="xsd:string"/>          <!-- RECONNUE | EN_INSTANCE | NON_RECONNUE | EXPIREE -->
+          <xsd:element name="droitsOuverts" type="xsd:boolean"/>
+          <xsd:element name="filiere" type="xsd:string"/>
+          <xsd:element name="tauxPriseEnCharge" type="xsd:int"/>
+          <xsd:element name="dateDebut" type="xsd:date" minOccurs="0"/>
+          <xsd:element name="dateFin" type="xsd:date" minOccurs="0"/>
+        </xsd:sequence></xsd:complexType>
+      </xsd:element>
+
+      <xsd:element name="demanderAccordPrealable">
+        <xsd:complexType><xsd:sequence>
+          <xsd:element name="identifiantUnique" type="xsd:string"/>
+          <xsd:element name="typePriseEnCharge" type="xsd:string"/> <!-- HOSPITALISATION_A_DOMICILE -->
+          <xsd:element name="codeAffection" type="xsd:string"/>
+          <xsd:element name="codeCIM10" type="xsd:string"/>
+          <xsd:element name="dateDebut" type="xsd:date"/>
+          <xsd:element name="dateFin" type="xsd:date"/>
+          <xsd:element name="actes" type="tns:Acte" maxOccurs="unbounded"/>
+        </xsd:sequence></xsd:complexType>
+      </xsd:element>
+      <xsd:element name="demanderAccordPrealableResponse">
+        <xsd:complexType><xsd:sequence>
+          <xsd:element name="numeroAccord" type="xsd:string"/>
+          <xsd:element name="decision" type="xsd:string"/>        <!-- ACCORDE | REFUSE | EN_ETUDE -->
+          <xsd:element name="tauxPriseEnCharge" type="xsd:int"/>
+          <xsd:element name="dateDebut" type="xsd:date"/>
+          <xsd:element name="dateFin" type="xsd:date"/>
+          <xsd:element name="motif" type="xsd:string" minOccurs="0"/>
+        </xsd:sequence></xsd:complexType>
+      </xsd:element>
+
+      <xsd:element name="consulterAccordPrealable">
+        <xsd:complexType><xsd:sequence>
+          <xsd:element name="numeroAccord" type="xsd:string"/>
+        </xsd:sequence></xsd:complexType>
+      </xsd:element>
+      <xsd:element name="consulterAccordPrealableResponse">
+        <xsd:complexType><xsd:sequence>
+          <xsd:element name="numeroAccord" type="xsd:string"/>
+          <xsd:element name="identifiantUnique" type="xsd:string"/>
+          <xsd:element name="typePriseEnCharge" type="xsd:string"/>
+          <xsd:element name="decision" type="xsd:string"/>        <!-- ACCORDE | REFUSE | EN_ETUDE | ANNULE -->
+          <xsd:element name="tauxPriseEnCharge" type="xsd:int"/>
+          <xsd:element name="dateDebut" type="xsd:date"/>
+          <xsd:element name="dateFin" type="xsd:date"/>
+          <xsd:element name="actes" type="tns:ActeAccorde" minOccurs="0" maxOccurs="unbounded"/>
+          <xsd:element name="avenants" type="tns:Avenant" minOccurs="0" maxOccurs="unbounded"/>
+          <xsd:element name="motif" type="xsd:string" minOccurs="0"/>
+        </xsd:sequence></xsd:complexType>
+      </xsd:element>
+
+      <xsd:element name="demanderAvenantAccord">
+        <xsd:complexType><xsd:sequence>
+          <xsd:element name="numeroAccord" type="xsd:string"/>
+          <xsd:element name="actes" type="tns:Acte" maxOccurs="unbounded"/>
+          <xsd:element name="motif" type="xsd:string"/>
+        </xsd:sequence></xsd:complexType>
+      </xsd:element>
+      <xsd:element name="demanderAvenantAccordResponse">
+        <xsd:complexType><xsd:sequence>
+          <xsd:element name="numeroAccord" type="xsd:string"/>
+          <xsd:element name="numeroAvenant" type="xsd:string" minOccurs="0"/>
+          <xsd:element name="decision" type="xsd:string"/>        <!-- ACCORDE | REFUSE -->
+          <xsd:element name="motif" type="xsd:string" minOccurs="0"/>
+        </xsd:sequence></xsd:complexType>
+      </xsd:element>
+
+      <xsd:element name="annulerAccordPrealable">
+        <xsd:complexType><xsd:sequence>
+          <xsd:element name="numeroAccord" type="xsd:string"/>
+          <xsd:element name="motif" type="xsd:string"/>
+        </xsd:sequence></xsd:complexType>
+      </xsd:element>
+      <xsd:element name="annulerAccordPrealableResponse">
+        <xsd:complexType><xsd:sequence>
+          <xsd:element name="numeroAccord" type="xsd:string"/>
+          <xsd:element name="decision" type="xsd:string"/>        <!-- ANNULE -->
+          <xsd:element name="dateAnnulation" type="xsd:dateTime"/>
+        </xsd:sequence></xsd:complexType>
+      </xsd:element>
+
+      <xsd:element name="obtenirCompteRenduSortieCertifie">
+        <xsd:complexType><xsd:sequence>
+          <xsd:element name="identifiantUnique" type="xsd:string"/>
+          <xsd:element name="numeroSejour" type="xsd:string"/>
+        </xsd:sequence></xsd:complexType>
+      </xsd:element>
+      <xsd:element name="obtenirCompteRenduSortieCertifieResponse">
+        <xsd:complexType><xsd:sequence>
+          <xsd:element name="compteRendu" type="tns:CompteRenduSortie"/>
+        </xsd:sequence></xsd:complexType>
+      </xsd:element>
+
+      <xsd:element name="demanderReadmission">
+        <xsd:complexType><xsd:sequence>
+          <xsd:element name="identifiantUnique" type="xsd:string"/>
+          <xsd:element name="serviceHospitalier" type="xsd:string"/>
+          <xsd:element name="motif" type="xsd:string"/>
+          <xsd:element name="niveauUrgence" type="xsd:string"/>   <!-- URGENT | CRITIQUE -->
+        </xsd:sequence></xsd:complexType>
+      </xsd:element>
+      <xsd:element name="demanderReadmissionResponse">
+        <xsd:complexType><xsd:sequence>
+          <xsd:element name="numeroReservation" type="xsd:string"/>
+          <xsd:element name="serviceHospitalier" type="xsd:string"/>
+          <xsd:element name="heurePrevue" type="xsd:dateTime"/>
+          <xsd:element name="statut" type="xsd:string"/>          <!-- RESERVE | LISTE_ATTENTE -->
+        </xsd:sequence></xsd:complexType>
+      </xsd:element>
+
+      <xsd:element name="LegacyFault">
+        <xsd:complexType><xsd:sequence>
+          <xsd:element name="code" type="xsd:string"/>            <!-- AssureInconnu | AccordInexistant | DocumentIndisponible | DemandeInvalide | NonAutorise -->
+          <xsd:element name="message" type="xsd:string"/>
+        </xsd:sequence></xsd:complexType>
+      </xsd:element>
+    </xsd:schema>
+  </wsdl:types>
+
+  <!-- ===== Messages ===== -->
+  <wsdl:message name="consulterStatutAPCIRequest"><wsdl:part name="parameters" element="tns:consulterStatutAPCI"/></wsdl:message>
+  <wsdl:message name="consulterStatutAPCIResponse"><wsdl:part name="parameters" element="tns:consulterStatutAPCIResponse"/></wsdl:message>
+  <wsdl:message name="demanderAccordPrealableRequest"><wsdl:part name="parameters" element="tns:demanderAccordPrealable"/></wsdl:message>
+  <wsdl:message name="demanderAccordPrealableResponse"><wsdl:part name="parameters" element="tns:demanderAccordPrealableResponse"/></wsdl:message>
+  <wsdl:message name="consulterAccordPrealableRequest"><wsdl:part name="parameters" element="tns:consulterAccordPrealable"/></wsdl:message>
+  <wsdl:message name="consulterAccordPrealableResponse"><wsdl:part name="parameters" element="tns:consulterAccordPrealableResponse"/></wsdl:message>
+  <wsdl:message name="demanderAvenantAccordRequest"><wsdl:part name="parameters" element="tns:demanderAvenantAccord"/></wsdl:message>
+  <wsdl:message name="demanderAvenantAccordResponse"><wsdl:part name="parameters" element="tns:demanderAvenantAccordResponse"/></wsdl:message>
+  <wsdl:message name="annulerAccordPrealableRequest"><wsdl:part name="parameters" element="tns:annulerAccordPrealable"/></wsdl:message>
+  <wsdl:message name="annulerAccordPrealableResponse"><wsdl:part name="parameters" element="tns:annulerAccordPrealableResponse"/></wsdl:message>
+  <wsdl:message name="obtenirCompteRenduSortieCertifieRequest"><wsdl:part name="parameters" element="tns:obtenirCompteRenduSortieCertifie"/></wsdl:message>
+  <wsdl:message name="obtenirCompteRenduSortieCertifieResponse"><wsdl:part name="parameters" element="tns:obtenirCompteRenduSortieCertifieResponse"/></wsdl:message>
+  <wsdl:message name="demanderReadmissionRequest"><wsdl:part name="parameters" element="tns:demanderReadmission"/></wsdl:message>
+  <wsdl:message name="demanderReadmissionResponse"><wsdl:part name="parameters" element="tns:demanderReadmissionResponse"/></wsdl:message>
+  <wsdl:message name="LegacyFault"><wsdl:part name="fault" element="tns:LegacyFault"/></wsdl:message>
+
+  <!-- ===== Port type ===== -->
+  <wsdl:portType name="LegacyBridgePortType">
+    <wsdl:operation name="consulterStatutAPCI">
+      <wsdl:input message="tns:consulterStatutAPCIRequest"/>
+      <wsdl:output message="tns:consulterStatutAPCIResponse"/>
+      <wsdl:fault name="LegacyFault" message="tns:LegacyFault"/>
+    </wsdl:operation>
+    <wsdl:operation name="demanderAccordPrealable">
+      <wsdl:input message="tns:demanderAccordPrealableRequest"/>
+      <wsdl:output message="tns:demanderAccordPrealableResponse"/>
+      <wsdl:fault name="LegacyFault" message="tns:LegacyFault"/>
+    </wsdl:operation>
+    <wsdl:operation name="consulterAccordPrealable">
+      <wsdl:input message="tns:consulterAccordPrealableRequest"/>
+      <wsdl:output message="tns:consulterAccordPrealableResponse"/>
+      <wsdl:fault name="LegacyFault" message="tns:LegacyFault"/>
+    </wsdl:operation>
+    <wsdl:operation name="demanderAvenantAccord">
+      <wsdl:input message="tns:demanderAvenantAccordRequest"/>
+      <wsdl:output message="tns:demanderAvenantAccordResponse"/>
+      <wsdl:fault name="LegacyFault" message="tns:LegacyFault"/>
+    </wsdl:operation>
+    <wsdl:operation name="annulerAccordPrealable">
+      <wsdl:input message="tns:annulerAccordPrealableRequest"/>
+      <wsdl:output message="tns:annulerAccordPrealableResponse"/>
+      <wsdl:fault name="LegacyFault" message="tns:LegacyFault"/>
+    </wsdl:operation>
+    <wsdl:operation name="obtenirCompteRenduSortieCertifie">
+      <wsdl:input message="tns:obtenirCompteRenduSortieCertifieRequest"/>
+      <wsdl:output message="tns:obtenirCompteRenduSortieCertifieResponse"/>
+      <wsdl:fault name="LegacyFault" message="tns:LegacyFault"/>
+    </wsdl:operation>
+    <wsdl:operation name="demanderReadmission">
+      <wsdl:input message="tns:demanderReadmissionRequest"/>
+      <wsdl:output message="tns:demanderReadmissionResponse"/>
+      <wsdl:fault name="LegacyFault" message="tns:LegacyFault"/>
+    </wsdl:operation>
+  </wsdl:portType>
+
+  <!-- ===== Binding: SOAP 1.1, document/literal ===== -->
+  <wsdl:binding name="LegacyBridgeBinding" type="tns:LegacyBridgePortType">
+    <soap:binding style="document" transport="http://schemas.xmlsoap.org/soap/http"/>
+    <wsdl:operation name="consulterStatutAPCI">
+      <soap:operation soapAction="http://homeward.tn/legacy/v1/consulterStatutAPCI"/>
+      <wsdl:input><soap:body use="literal"/></wsdl:input>
+      <wsdl:output><soap:body use="literal"/></wsdl:output>
+      <wsdl:fault name="LegacyFault"><soap:fault name="LegacyFault" use="literal"/></wsdl:fault>
+    </wsdl:operation>
+    <wsdl:operation name="demanderAccordPrealable">
+      <soap:operation soapAction="http://homeward.tn/legacy/v1/demanderAccordPrealable"/>
+      <wsdl:input><soap:body use="literal"/></wsdl:input>
+      <wsdl:output><soap:body use="literal"/></wsdl:output>
+      <wsdl:fault name="LegacyFault"><soap:fault name="LegacyFault" use="literal"/></wsdl:fault>
+    </wsdl:operation>
+    <wsdl:operation name="consulterAccordPrealable">
+      <soap:operation soapAction="http://homeward.tn/legacy/v1/consulterAccordPrealable"/>
+      <wsdl:input><soap:body use="literal"/></wsdl:input>
+      <wsdl:output><soap:body use="literal"/></wsdl:output>
+      <wsdl:fault name="LegacyFault"><soap:fault name="LegacyFault" use="literal"/></wsdl:fault>
+    </wsdl:operation>
+    <wsdl:operation name="demanderAvenantAccord">
+      <soap:operation soapAction="http://homeward.tn/legacy/v1/demanderAvenantAccord"/>
+      <wsdl:input><soap:body use="literal"/></wsdl:input>
+      <wsdl:output><soap:body use="literal"/></wsdl:output>
+      <wsdl:fault name="LegacyFault"><soap:fault name="LegacyFault" use="literal"/></wsdl:fault>
+    </wsdl:operation>
+    <wsdl:operation name="annulerAccordPrealable">
+      <soap:operation soapAction="http://homeward.tn/legacy/v1/annulerAccordPrealable"/>
+      <wsdl:input><soap:body use="literal"/></wsdl:input>
+      <wsdl:output><soap:body use="literal"/></wsdl:output>
+      <wsdl:fault name="LegacyFault"><soap:fault name="LegacyFault" use="literal"/></wsdl:fault>
+    </wsdl:operation>
+    <wsdl:operation name="obtenirCompteRenduSortieCertifie">
+      <soap:operation soapAction="http://homeward.tn/legacy/v1/obtenirCompteRenduSortieCertifie"/>
+      <wsdl:input><soap:body use="literal"/></wsdl:input>
+      <wsdl:output><soap:body use="literal"/></wsdl:output>
+      <wsdl:fault name="LegacyFault"><soap:fault name="LegacyFault" use="literal"/></wsdl:fault>
+    </wsdl:operation>
+    <wsdl:operation name="demanderReadmission">
+      <soap:operation soapAction="http://homeward.tn/legacy/v1/demanderReadmission"/>
+      <wsdl:input><soap:body use="literal"/></wsdl:input>
+      <wsdl:output><soap:body use="literal"/></wsdl:output>
+      <wsdl:fault name="LegacyFault"><soap:fault name="LegacyFault" use="literal"/></wsdl:fault>
+    </wsdl:operation>
+  </wsdl:binding>
+
+  <wsdl:service name="LegacyBridgeService">
+    <wsdl:port name="LegacyBridgePort" binding="tns:LegacyBridgeBinding">
+      <soap:address location="http://localhost:8080/soap/legacy"/> <!-- public endpoint = the API gateway -->
+    </wsdl:port>
+  </wsdl:service>
+</wsdl:definitions>

@@ -1,0 +1,16 @@
+{
+  "name": "homeward-legacy-bridge",
+  "version": "1.0.0",
+  "description": "HomeWard S1 Legacy Coverage and Records Bridge (SOAP)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "soap": "^1.14.2"
+  },
+  "private": true,
+  "engines": {
+    "node": ">=22.5"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "homeward-telemetry-hub",
+  "version": "1.0.0",
+  "description": "HomeWard S4 Telemetry and Early-Warning Hub (gRPC)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "^1.14.7",
+    "@grpc/proto-loader": "^0.8.1"
+  },
+  "private": true,
+  "engines": {
+    "node": ">=22.5"
+  }
+}

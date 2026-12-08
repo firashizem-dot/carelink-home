@@ -1,0 +1,485 @@
+openapi: 3.0.3
+info:
+  title: HomeWard - S2 Home Care Portal (REST)
+  version: 1.0.0
+  description: >
+    CRUD resources for patients and caregivers in the virtual ward: home visits
+    (the CDC's "rendez-vous"), daily symptom check-ins, supply requests and an
+    in-app inbox. Contract-first: the service validates every request against
+    this file at runtime. POST /visits accepts an Idempotency-Key header so
+    retries from the orchestrator never double-book.
+servers:
+  - url: /api/v1
+tags:
+  - name: patients
+  - name: visits
+  - name: follow-up
+paths:
+  /patients:
+    get:
+      tags: [patients]
+      summary: List patient profiles
+      parameters:
+        - { in: query, name: zone, schema: { $ref: '#/components/schemas/Zone' } }
+        - { in: query, name: status, schema: { $ref: '#/components/schemas/PatientStatus' } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Patient' } } } } }
+  /patients/{patientId}:
+    parameters:
+      - $ref: '#/components/parameters/PatientId'
+    get:
+      tags: [patients]
+      summary: Read a patient profile
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Patient' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [patients]
+      summary: Create or replace a profile (idempotent; used by the orchestrator in WF-1)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/PatientPut' } } }
+      responses:
+        '200': { description: Replaced, content: { application/json: { schema: { $ref: '#/components/schemas/Patient' } } } }
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Patient' } } } }
+    patch:
+      tags: [patients]
+      summary: Update contact details, language, access notes or status
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/PatientPatch' } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Patient' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /patients/{patientId}/caregivers:
+    parameters:
+      - $ref: '#/components/parameters/PatientId'
+    get:
+      tags: [patients]
+      summary: List caregivers
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Caregiver' } } } } }
+    post:
+      tags: [patients]
+      summary: Add a caregiver
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/CaregiverInput' } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Caregiver' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /caregivers/{caregiverId}:
+    parameters:
+      - { in: path, name: caregiverId, required: true, schema: { type: string } }
+    patch:
+      tags: [patients]
+      summary: Update a caregiver
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/CaregiverPatch' } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Caregiver' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [patients]
+      summary: Remove a caregiver
+      responses:
+        '204': { description: Deleted }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /visit-slots:
+    get:
+      tags: [visits]
+      summary: Search availability of nurses, technicians and physicians
+      parameters:
+        - { in: query, name: zone, schema: { $ref: '#/components/schemas/Zone' } }
+        - { in: query, name: type, schema: { $ref: '#/components/schemas/VisitType' } }
+        - { in: query, name: staffId, schema: { type: string } }
+        - { in: query, name: from, schema: { type: string, format: date-time } }
+        - { in: query, name: to, schema: { type: string, format: date-time } }
+        - { in: query, name: available, schema: { type: boolean, default: true } }
+      responses:
+        '200': { description: "OK, ordered by start time", content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/VisitSlot' } } } } }
+    post:
+      tags: [visits]
+      summary: Publish a new slot (administrator)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/VisitSlotInput' } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/VisitSlot' } } } }
+  /visit-slots/{slotId}:
+    parameters:
+      - { in: path, name: slotId, required: true, schema: { type: string } }
+    delete:
+      tags: [visits]
+      summary: Withdraw a free slot
+      responses:
+        '204': { description: Deleted }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /visits:
+    get:
+      tags: [visits]
+      summary: List visits (patient view, nurse tour of the day)
+      parameters:
+        - { in: query, name: patientId, schema: { type: string, format: uuid } }
+        - { in: query, name: staffId, schema: { type: string } }
+        - { in: query, name: date, schema: { type: string, format: date } }
+        - { in: query, name: status, schema: { $ref: '#/components/schemas/VisitStatus' } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Visit' } } } } }
+    post:
+      tags: [visits]
+      summary: Book a visit (slotId required except for TELECONSULTATION)
+      parameters:
+        - { in: header, name: Idempotency-Key, required: false, schema: { type: string, maxLength: 200 } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/VisitInput' } } }
+      responses:
+        '201': { description: Booked, content: { application/json: { schema: { $ref: '#/components/schemas/Visit' } } } }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /visits/{visitId}:
+    parameters:
+      - { in: path, name: visitId, required: true, schema: { type: string } }
+    get:
+      tags: [visits]
+      summary: Read a visit
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Visit' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [visits]
+      summary: Confirm, reschedule (new slotId), complete, cancel or mark missed
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/VisitPatch' } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Visit' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    delete:
+      tags: [visits]
+      summary: Cancel a visit (same as PATCH status=CANCELLED)
+      responses:
+        '204': { description: Cancelled }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /patients/{patientId}/symptom-reports:
+    parameters:
+      - $ref: '#/components/parameters/PatientId'
+    get:
+      tags: [follow-up]
+      summary: List daily check-ins, newest first
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/SymptomReport' } } } } }
+    post:
+      tags: [follow-up]
+      summary: Submit today's check-in
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/SymptomReportInput' } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/SymptomReport' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /symptom-reports/{reportId}:
+    parameters:
+      - { in: path, name: reportId, required: true, schema: { type: string } }
+    patch:
+      tags: [follow-up]
+      summary: Correct a check-in
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/SymptomReportPatch' } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/SymptomReport' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [follow-up]
+      summary: Delete a check-in
+      responses:
+        '204': { description: Deleted }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /patients/{patientId}/supply-requests:
+    parameters:
+      - $ref: '#/components/parameters/PatientId'
+    get:
+      tags: [follow-up]
+      summary: List supply requests
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/SupplyRequest' } } } } }
+    post:
+      tags: [follow-up]
+      summary: Request supplies
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/SupplyRequestInput' } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/SupplyRequest' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /supply-requests/{requestId}:
+    parameters:
+      - { in: path, name: requestId, required: true, schema: { type: string } }
+    patch:
+      tags: [follow-up]
+      summary: Move a request through its workflow
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/SupplyRequestPatch' } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/SupplyRequest' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [follow-up]
+      summary: Withdraw a pending request
+      responses:
+        '204': { description: Deleted }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /patients/{patientId}/notifications:
+    parameters:
+      - $ref: '#/components/parameters/PatientId'
+    get:
+      tags: [follow-up]
+      summary: Inbox, newest first
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Notification' } } } } }
+    post:
+      tags: [follow-up]
+      summary: Post a message to the patient or the caregivers (orchestrator)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/NotificationInput' } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Notification' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /notifications/{notificationId}:
+    parameters:
+      - { in: path, name: notificationId, required: true, schema: { type: string } }
+    patch:
+      tags: [follow-up]
+      summary: Mark as read
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, additionalProperties: false, required: [read], properties: { read: { type: boolean } } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Notification' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+components:
+  parameters:
+    PatientId:
+      in: path
+      name: patientId
+      required: true
+      schema: { type: string, format: uuid }
+  responses:
+    NotFound: { description: Not found, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    Conflict: { description: Invalid state transition or slot taken, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    Unprocessable: { description: Business rule violated, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  schemas:
+    Zone: { type: string, enum: [TUNIS-NORD, TUNIS-SUD, ARIANA] }
+    PatientStatus: { type: string, enum: [ACTIVE, INACTIVE] }
+    VisitType: { type: string, enum: [DEVICE_INSTALLATION, NURSE_VISIT, PHYSICIAN_HOME_VISIT, TELECONSULTATION] }
+    VisitStatus: { type: string, enum: [REQUESTED, CONFIRMED, DONE, CANCELLED, MISSED] }
+    Priority: { type: string, enum: [ROUTINE, URGENT] }
+    Error:
+      type: object
+      properties: { code: { type: string }, message: { type: string } }
+    Patient:
+      type: object
+      properties:
+        patientId: { type: string, format: uuid }
+        identifiantUnique: { type: string, description: CNAM insured identifier }
+        firstName: { type: string }
+        lastName: { type: string }
+        birthDate: { type: string, format: date }
+        phone: { type: string }
+        address: { type: string }
+        zone: { $ref: '#/components/schemas/Zone' }
+        preferredLanguage: { type: string, enum: [ar, fr, en] }
+        accessNotes: { type: string }
+        status: { $ref: '#/components/schemas/PatientStatus' }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    PatientPut:
+      type: object
+      additionalProperties: false
+      required: [identifiantUnique, firstName, lastName, zone]
+      properties:
+        identifiantUnique: { type: string }
+        firstName: { type: string }
+        lastName: { type: string }
+        birthDate: { type: string, format: date }
+        phone: { type: string }
+        address: { type: string }
+        zone: { $ref: '#/components/schemas/Zone' }
+        preferredLanguage: { type: string, enum: [ar, fr, en] }
+        accessNotes: { type: string }
+        status: { $ref: '#/components/schemas/PatientStatus' }
+    PatientPatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        phone: { type: string }
+        address: { type: string }
+        preferredLanguage: { type: string, enum: [ar, fr, en] }
+        accessNotes: { type: string }
+        status: { $ref: '#/components/schemas/PatientStatus' }
+    Caregiver:
+      type: object
+      properties:
+        caregiverId: { type: string }
+        patientId: { type: string, format: uuid }
+        name: { type: string }
+        relation: { type: string }
+        phone: { type: string }
+        notifyOnAlerts: { type: boolean }
+    CaregiverInput:
+      type: object
+      additionalProperties: false
+      required: [name, relation, phone]
+      properties:
+        name: { type: string, minLength: 1 }
+        relation: { type: string }
+        phone: { type: string }
+        notifyOnAlerts: { type: boolean, default: true }
+    CaregiverPatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        relation: { type: string }
+        phone: { type: string }
+        notifyOnAlerts: { type: boolean }
+    VisitSlot:
+      type: object
+      properties:
+        slotId: { type: string }
+        staffId: { type: string }
+        zone: { $ref: '#/components/schemas/Zone' }
+        type: { $ref: '#/components/schemas/VisitType' }
+        startAt: { type: string, format: date-time }
+        endAt: { type: string, format: date-time }
+        available: { type: boolean }
+    VisitSlotInput:
+      type: object
+      additionalProperties: false
+      required: [staffId, zone, type, startAt, endAt]
+      properties:
+        staffId: { type: string }
+        zone: { $ref: '#/components/schemas/Zone' }
+        type: { $ref: '#/components/schemas/VisitType' }
+        startAt: { type: string, format: date-time }
+        endAt: { type: string, format: date-time }
+    Visit:
+      type: object
+      properties:
+        visitId: { type: string }
+        patientId: { type: string, format: uuid }
+        episodeId: { type: string }
+        slotId: { type: string, nullable: true }
+        staffId: { type: string }
+        type: { $ref: '#/components/schemas/VisitType' }
+        priority: { $ref: '#/components/schemas/Priority' }
+        status: { $ref: '#/components/schemas/VisitStatus' }
+        scheduledAt: { type: string, format: date-time }
+        authorizationNumber: { type: string, nullable: true }
+        notes: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    VisitInput:
+      type: object
+      additionalProperties: false
+      required: [patientId, type]
+      properties:
+        patientId: { type: string, format: uuid }
+        type: { $ref: '#/components/schemas/VisitType' }
+        priority: { $ref: '#/components/schemas/Priority' }
+        slotId: { type: string }
+        staffId: { type: string, description: Required for TELECONSULTATION }
+        scheduledAt: { type: string, format: date-time, description: TELECONSULTATION only; default now }
+        episodeId: { type: string }
+        authorizationNumber: { type: string }
+        notes: { type: string }
+    VisitPatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        status: { type: string, enum: [CONFIRMED, DONE, CANCELLED, MISSED] }
+        slotId: { type: string, description: Reschedule to another free slot }
+        notes: { type: string }
+    SymptomReport:
+      type: object
+      properties:
+        reportId: { type: string }
+        patientId: { type: string, format: uuid }
+        date: { type: string, format: date }
+        breathlessness: { type: integer }
+        swelling: { type: integer }
+        fatigue: { type: integer }
+        comment: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+    SymptomReportInput:
+      type: object
+      additionalProperties: false
+      required: [breathlessness, swelling, fatigue]
+      properties:
+        breathlessness: { type: integer, minimum: 0, maximum: 10 }
+        swelling: { type: integer, minimum: 0, maximum: 10 }
+        fatigue: { type: integer, minimum: 0, maximum: 10 }
+        comment: { type: string, maxLength: 500 }
+    SymptomReportPatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        breathlessness: { type: integer, minimum: 0, maximum: 10 }
+        swelling: { type: integer, minimum: 0, maximum: 10 }
+        fatigue: { type: integer, minimum: 0, maximum: 10 }
+        comment: { type: string, maxLength: 500 }
+    SupplyItem: { type: string, enum: [TEST_STRIPS, DRESSINGS, BATTERIES, OXYGEN_TUBING, OTHER] }
+    SupplyRequest:
+      type: object
+      properties:
+        requestId: { type: string }
+        patientId: { type: string, format: uuid }
+        item: { $ref: '#/components/schemas/SupplyItem' }
+        quantity: { type: integer }
+        status: { type: string, enum: [REQUESTED, APPROVED, DELIVERED, CANCELLED] }
+        note: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+    SupplyRequestInput:
+      type: object
+      additionalProperties: false
+      required: [item, quantity]
+      properties:
+        item: { $ref: '#/components/schemas/SupplyItem' }
+        quantity: { type: integer, minimum: 1, maximum: 50 }
+        note: { type: string, maxLength: 300 }
+    SupplyRequestPatch:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { type: string, enum: [APPROVED, DELIVERED, CANCELLED] }
+    Notification:
+      type: object
+      properties:
+        notificationId: { type: string }
+        patientId: { type: string, format: uuid }
+        audience: { type: string, enum: [PATIENT, CAREGIVER] }
+        kind: { type: string, enum: [WELCOME, VISIT_BOOKED, CHECKIN_REQUEST, ALERT, INFO] }
+        text: { type: string }
+        read: { type: boolean }
+        createdAt: { type: string, format: date-time }
+    NotificationInput:
+      type: object
+      additionalProperties: false
+      required: [audience, kind, text]
+      properties:
+        audience: { type: string, enum: [PATIENT, CAREGIVER] }
+        kind: { type: string, enum: [WELCOME, VISIT_BOOKED, CHECKIN_REQUEST, ALERT, INFO] }
+        text: { type: string, minLength: 1, maxLength: 500 }

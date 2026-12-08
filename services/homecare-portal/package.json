@@ -1,0 +1,19 @@
+{
+  "name": "homeward-homecare-portal",
+  "version": "1.0.0",
+  "description": "HomeWard S2 Home Care Portal (REST)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^5.3.0",
+    "express-openapi-validator": "^5.6.2",
+    "swagger-ui-express": "^5.0.1",
+    "yaml": "^2.9.1"
+  },
+  "private": true,
+  "engines": {
+    "node": ">=22.5"
+  }
+}

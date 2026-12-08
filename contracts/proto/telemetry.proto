@@ -1,0 +1,184 @@
+// HomeWard - S4 Telemetry & Early-Warning Hub (gRPC contract, proto3)
+// Contract-first: this file is loaded at runtime by the hub (Node), the
+// orchestrator (Node), the device simulator (Python) and the browser (gRPC-Web).
+// Breaking changes require a new package version (homeward.telemetry.v2).
+syntax = "proto3";
+
+package homeward.telemetry.v1;
+
+service TelemetryHub {
+  // Client streaming: a home kit uploads a stream of readings (device simulator).
+  rpc StreamReadings(stream Reading) returns (IngestSummary);
+
+  // Bidirectional streaming: readings go up, commands (e.g. new sampling rate) come down.
+  rpc DeviceSession(stream DeviceMessage) returns (stream HubCommand);
+
+  // Server streaming: live vitals of one patient (web client via gRPC-Web).
+  rpc WatchVitals(WatchRequest) returns (stream Reading);
+
+  // Server streaming: alert feed (orchestrator WF-2 trigger, clinician live feed).
+  // Unacknowledged alerts are replayed first when include_unacknowledged is true.
+  rpc SubscribeAlerts(AlertSubscription) returns (stream Alert);
+
+  // Unary: activate or replace a patient's monitoring profile (WF-1 step 6, WF-2 intensify).
+  rpc UpsertMonitoringProfile(MonitoringProfile) returns (ProfileAck);
+
+  // Unary: stop monitoring (WF-1 compensation, discharge).
+  rpc DeactivateMonitoringProfile(PatientRef) returns (ProfileAck);
+
+  // Unary: link an alert to its escalation case (orchestrator) or mark it handled (clinician).
+  rpc AcknowledgeAlert(AlertAck) returns (Alert);
+
+  // Unary: latest value per metric for a patient card.
+  rpc GetLatestReadings(PatientRef) returns (ReadingsSnapshot);
+}
+
+enum Metric {
+  METRIC_UNSPECIFIED = 0;
+  HEART_RATE = 1;        // /min    (LOINC 8867-4)
+  SPO2 = 2;              // %       (LOINC 59408-5)
+  SYSTOLIC_BP = 3;       // mm[Hg]  (LOINC 8480-6)
+  DIASTOLIC_BP = 4;      // mm[Hg]  (LOINC 8462-4)
+  BODY_WEIGHT = 5;       // kg      (LOINC 29463-7)
+  GLUCOSE = 6;           // mg/dL
+  RESPIRATORY_RATE = 7;  // /min    (LOINC 9279-1)
+}
+
+enum RuleType {
+  RULE_TYPE_UNSPECIFIED = 0;
+  THRESHOLD_BELOW = 1;   // value < threshold
+  THRESHOLD_ABOVE = 2;   // value > threshold
+  SUSTAINED_BELOW = 3;   // every value < threshold for window_seconds
+  TREND_RISE = 4;        // value - min(window) >= threshold
+  MISSING_DATA = 5;      // no reading at all for window_seconds
+  SUSTAINED_ABOVE = 6;   // every value > threshold for window_seconds
+}
+
+enum Severity {
+  SEVERITY_UNSPECIFIED = 0;
+  WATCH = 1;
+  URGENT = 2;
+  CRITICAL = 3;
+}
+
+enum AlertStatus {
+  ALERT_STATUS_UNSPECIFIED = 0;
+  NEW = 1;           // raised, not yet linked to a case
+  ACKNOWLEDGED = 2;  // linked to an escalation case by the orchestrator
+  HANDLED = 3;       // closed by a clinician
+}
+
+// Times are epoch milliseconds: readings carry simulated (event) time from the
+// device kit; alerts carry the wall-clock time at which the hub raised them.
+message Reading {
+  string device_id = 1;
+  string patient_id = 2;
+  Metric metric = 3;
+  double value = 4;
+  string unit = 5;           // UCUM unit
+  int64 measured_at_ms = 6;
+}
+
+message IngestSummary {
+  int32 accepted = 1;
+  int32 rejected = 2;
+  int32 alerts_raised = 3;
+}
+
+message DeviceHello {
+  string patient_id = 1;
+  string kit = 2;
+  repeated string device_ids = 3;
+}
+
+message DeviceMessage {
+  oneof payload {
+    DeviceHello hello = 1;
+    Reading reading = 2;
+  }
+}
+
+message SetSampling {
+  int32 sampling_seconds = 1;
+  string reason = 2;
+}
+
+message Notice {
+  string text = 1;
+}
+
+message HubCommand {
+  oneof command {
+    SetSampling set_sampling = 1;
+    Notice notice = 2;
+  }
+}
+
+message WatchRequest {
+  string patient_id = 1;
+}
+
+message AlertSubscription {
+  repeated Severity severities = 1;  // empty = all
+  string zone = 2;                   // empty = all zones
+  string patient_id = 3;             // empty = all patients
+  bool include_unacknowledged = 4;
+}
+
+message Rule {
+  string rule_id = 1;
+  Metric metric = 2;   // ignored for MISSING_DATA
+  RuleType type = 3;
+  double threshold = 4;
+  int32 window_seconds = 5;  // event-time window
+  Severity severity = 6;
+  string description = 7;
+}
+
+message MonitoringProfile {
+  string patient_id = 1;
+  string episode_id = 2;
+  string condition = 3;        // HEART_FAILURE | COPD | DIABETES
+  string zone = 4;
+  int32 sampling_seconds = 5;  // wall-clock seconds between kit readings
+  repeated Rule rules = 6;
+}
+
+message ProfileAck {
+  string patient_id = 1;
+  bool active = 2;
+  int32 rule_count = 3;
+  string message = 4;
+}
+
+message PatientRef {
+  string patient_id = 1;
+}
+
+message Alert {
+  string alert_id = 1;
+  string patient_id = 2;
+  string episode_id = 3;
+  string zone = 4;
+  string rule_id = 5;
+  Metric metric = 6;
+  Severity severity = 7;
+  double observed_value = 8;
+  string message = 9;
+  int64 raised_at_ms = 10;
+  AlertStatus status = 11;
+  string case_id = 12;
+}
+
+message AlertAck {
+  string alert_id = 1;
+  string case_id = 2;
+  string actor = 3;
+  bool handled = 4;
+}
+
+message ReadingsSnapshot {
+  string patient_id = 1;
+  repeated Reading latest = 2;
+  int64 last_seen_ms = 3;
+}

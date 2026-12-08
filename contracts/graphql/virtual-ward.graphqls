@@ -1,0 +1,202 @@
+"""
+HomeWard - S3 Virtual Ward Board (GraphQL contract, SDL).
+Schema-first: the service builds its executable schema from this file.
+Timestamps are ISO-8601 strings (UTC).
+"""
+
+enum Condition { HEART_FAILURE COPD DIABETES }
+enum EpisodeStatus { ADMITTING ACTIVE ESCALATED CLOSED CANCELLED }
+enum RiskLevel { LOW MEDIUM HIGH }
+enum Severity { WATCH URGENT CRITICAL }
+enum CaseStatus { OPEN IN_PROGRESS RESOLVED }
+enum TeamRole { COORDINATING_PHYSICIAN NURSE TECHNICIAN }
+enum RuleType { THRESHOLD_BELOW THRESHOLD_ABOVE SUSTAINED_BELOW SUSTAINED_ABOVE TREND_RISE MISSING_DATA }
+
+"A stay in the virtual ward, from admission (WF-1) to closure."
+type CareEpisode {
+  id: ID!
+  patientId: ID!
+  condition: Condition!
+  status: EpisodeStatus!
+  riskLevel: RiskLevel!
+  zone: String!
+  authorizationNumber: String
+  coverageRate: Int
+  admittedAt: String!
+  activatedAt: String
+  closedAt: String
+  dischargeDiagnoses: [Diagnosis!]!
+  carePlan: CarePlan!
+  careTeam: [CareTeamMember!]!
+  escalations(status: CaseStatus): [EscalationCase!]!
+  notes: [ClinicalNote!]!
+  summary: PatientSummary
+}
+
+type Diagnosis { code: String! label: String! }
+
+"Clinical plan built from the condition template; the single source of monitoring rules."
+type CarePlan {
+  goals: [String!]!
+  visitFrequencyPerWeek: Int!
+  samplingSeconds: Int!
+  monitoringRules: [MonitoringRule!]!
+  escalationProtocol: [EscalationStep!]!
+  "Hospital department used for a readmission request."
+  referralDepartment: String!
+}
+
+type MonitoringRule {
+  ruleId: String!
+  metric: String!
+  type: RuleType!
+  threshold: Float!
+  windowSeconds: Int!
+  severity: Severity!
+  description: String!
+}
+
+"What the orchestrator must do for one severity (WF-2 is data-driven)."
+type EscalationStep {
+  severity: Severity!
+  actions: [String!]!
+  maxResponseMinutes: Int!
+}
+
+type CareTeamMember { id: ID! name: String! role: TeamRole! zone: String }
+
+type EscalationCase {
+  id: ID!
+  episodeId: ID!
+  patientId: ID!
+  alertIds: [String!]!
+  ruleId: String!
+  metric: String!
+  severity: Severity!
+  observedValue: Float
+  message: String!
+  alertRaisedAt: String!
+  openedAt: String!
+  status: CaseStatus!
+  actions: [CaseAction!]!
+  flags: [String!]!
+  resolvedAt: String
+  resolutionNote: String
+  "Seconds between the alert and the opened case (pipeline latency)."
+  responseSeconds: Int
+}
+
+type CaseAction { type: String! status: String! reference: String detail: String }
+
+type ClinicalNote { id: ID! author: String! text: String! createdAt: String! }
+
+"Read model maintained by the orchestrator (eventually consistent)."
+type PatientSummary {
+  patientId: ID!
+  displayName: String
+  age: Int
+  zone: String
+  coverageStatus: String
+  nextVisitAt: String
+  lastAlertAt: String
+  lastAlertSeverity: Severity
+  updatedAt: String!
+}
+
+type CountBy { key: String! count: Int! }
+
+type WardStats {
+  activeEpisodes: Int!
+  byCondition: [CountBy!]!
+  byRisk: [CountBy!]!
+  openEscalations: Int!
+  escalationsLast24h: Int!
+  medianAlertToCaseSeconds: Float
+  "Share of active episodes without a missing-data case."
+  deviceAdherenceRate: Float
+}
+
+type EpisodePage { items: [CareEpisode!]! total: Int! }
+
+input EpisodeFilter {
+  status: [EpisodeStatus!]
+  condition: Condition
+  riskLevel: RiskLevel
+  zone: String
+  nurseId: ID
+}
+
+input EscalationFilter {
+  status: CaseStatus
+  severity: Severity
+  patientId: ID
+  ruleId: String
+}
+
+input DiagnosisInput { code: String! label: String! }
+
+input CreateCareEpisodeInput {
+  patientId: ID!
+  condition: Condition!
+  zone: String!
+  authorizationNumber: String
+  coverageRate: Int
+  dischargeDiagnoses: [DiagnosisInput!]!
+}
+
+input PatientSummaryInput {
+  displayName: String
+  age: Int
+  zone: String
+  coverageStatus: String
+  nextVisitAt: String
+}
+
+input CaseActionInput { type: String! status: String! reference: String detail: String }
+
+input CreateEscalationCaseInput {
+  episodeId: ID!
+  alertId: String!
+  ruleId: String!
+  metric: String!
+  severity: Severity!
+  observedValue: Float
+  message: String!
+  alertRaisedAt: String!
+  actions: [CaseActionInput!]!
+  flags: [String!]
+}
+
+input UpdateEscalationCaseInput {
+  status: CaseStatus
+  resolutionNote: String
+  extraAlertId: String
+}
+
+type Query {
+  episode(id: ID!): CareEpisode
+  "Latest non-cancelled episode of a patient."
+  episodeByPatient(patientId: ID!): CareEpisode
+  episodes(filter: EpisodeFilter, first: Int = 20, offset: Int = 0): EpisodePage!
+  escalations(filter: EscalationFilter): [EscalationCase!]!
+  wardStats: WardStats!
+  careTeam(zone: String): [CareTeamMember!]!
+}
+
+type Mutation {
+  createCareEpisode(input: CreateCareEpisodeInput!): CareEpisode!
+  activateEpisode(id: ID!): CareEpisode!
+  cancelEpisode(id: ID!, reason: String!): CareEpisode!
+  closeEpisode(id: ID!, outcome: String!): CareEpisode!
+  updatePatientSummary(patientId: ID!, input: PatientSummaryInput!): PatientSummary!
+  "Also raises the episode risk; a CRITICAL case sets the episode to ESCALATED."
+  createEscalationCase(input: CreateEscalationCaseInput!): EscalationCase!
+  updateEscalationCase(id: ID!, input: UpdateEscalationCaseInput!): EscalationCase!
+  addClinicalNote(episodeId: ID!, author: String!, text: String!): ClinicalNote!
+  assignCareTeamMember(episodeId: ID!, memberId: ID!): CareEpisode!
+}
+
+type Subscription {
+  "Pushed over Server-Sent Events to open ward boards."
+  escalationOpened(zone: String): EscalationCase!
+}

@@ -1,0 +1,98 @@
+# HomeWard - full platform. `docker compose up --build`, then open http://localhost:8080
+# Only the gateway publishes ports. Services live on an internal network with no route outside.
+name: homeward
+
+x-health: &health
+  interval: 5s
+  timeout: 3s
+  retries: 30
+  start_period: 5s
+
+x-demo-clock: &demo-clock
+  TIME_SCALE: ${TIME_SCALE:-2880}            # simulated seconds per real second (1 real minute = 2 simulated days)
+
+services:
+  legacy-bridge:                             # S1 - SOAP
+    build: { context: ., dockerfile: services/legacy-bridge/Dockerfile }
+    environment:
+      SOAP_USER: orchestrator
+      SOAP_PASSWORD: ${SOAP_PASSWORD:-orchestrator-demo}
+      SOAP_DESK_USER: guichet
+      SOAP_DESK_PASSWORD: guichet-demo
+      CERT_SECRET: ${CERT_SECRET:-demo-his-signing-secret}
+    volumes: [legacy-data:/data]
+    networks: [backend]
+    healthcheck: { test: ["CMD", "wget", "-qO-", "http://localhost:8081/health"], <<: *health }
+
+  homecare-portal:                           # S2 - REST
+    build: { context: ., dockerfile: services/homecare-portal/Dockerfile }
+    volumes: [portal-data:/data]
+    networks: [backend]
+    healthcheck: { test: ["CMD", "wget", "-qO-", "http://localhost:8082/health"], <<: *health }
+
+  virtual-ward:                              # S3 - GraphQL
+    build: { context: ., dockerfile: services/virtual-ward/Dockerfile }
+    volumes: [ward-data:/data]
+    networks: [backend]
+    healthcheck: { test: ["CMD", "wget", "-qO-", "http://localhost:8083/health"], <<: *health }
+
+  telemetry-hub:                             # S4 - gRPC
+    build: { context: ., dockerfile: services/telemetry-hub/Dockerfile }
+    environment:
+      <<: *demo-clock
+      ALERT_COOLDOWN_SECONDS: ${ALERT_COOLDOWN_SECONDS:-20}
+    volumes: [telemetry-data:/data]
+    networks: [backend]
+    healthcheck: { test: ["CMD", "wget", "-qO-", "http://localhost:8085/"], <<: *health }
+
+  care-orchestrator:                         # S5 - business processes
+    build: { context: ., dockerfile: services/care-orchestrator/Dockerfile }
+    environment:
+      LEGACY_URL: http://legacy-bridge:8081/soap/legacy
+      PORTAL_URL: http://homecare-portal:8082/api/v1
+      WARD_URL: http://virtual-ward:8083/graphql
+      HUB_ADDR: telemetry-hub:50051
+      SOAP_USER: orchestrator
+      SOAP_PASSWORD: ${SOAP_PASSWORD:-orchestrator-demo}
+      CERT_SECRET: ${CERT_SECRET:-demo-his-signing-secret}
+    volumes: [orchestrator-data:/data]
+    networks: [backend]
+    depends_on:
+      legacy-bridge: { condition: service_healthy }
+      homecare-portal: { condition: service_healthy }
+      virtual-ward: { condition: service_healthy }
+      telemetry-hub: { condition: service_healthy }
+    healthcheck: { test: ["CMD", "wget", "-qO-", "http://localhost:8084/health"], <<: *health }
+
+  web-client:                                # single web client (static files)
+    build: { context: ., dockerfile: web/Dockerfile }
+    networks: [backend]
+
+  gateway:                                   # API gateway - the only published ports
+    build: { context: ., dockerfile: gateway/Dockerfile }
+    ports:
+      - "8080:8080"                          # browser: web, REST, SOAP, GraphQL, orchestrator, gRPC-Web
+      - "9090:9090"                          # device kits: native gRPC
+    networks: [edge, backend]
+    depends_on:
+      care-orchestrator: { condition: service_healthy }
+      web-client: { condition: service_started }
+
+  simulator:                                 # home kit; run on demand: docker compose run --rm simulator --patient <id> --kit <KIT>
+    build: { context: ., dockerfile: simulator/Dockerfile }
+    environment:
+      <<: *demo-clock
+    networks: [edge]
+    profiles: [demo]
+    depends_on: [gateway]
+
+networks:
+  edge: {}
+  backend: { internal: true }
+
+volumes:
+  legacy-data: {}
+  portal-data: {}
+  ward-data: {}
+  telemetry-data: {}
+  orchestrator-data: {}

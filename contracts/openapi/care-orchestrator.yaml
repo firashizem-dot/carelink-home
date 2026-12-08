@@ -1,0 +1,92 @@
+openapi: 3.0.3
+info:
+  title: HomeWard - S5 Care Pathway Orchestrator
+  version: 1.0.0
+  description: >
+    Entry point of the business processes. WF-1 (admission to the virtual ward)
+    is started here and runs asynchronously as a saga over S1 (SOAP), S2 (REST),
+    S3 (GraphQL) and S4 (gRPC). WF-2 (deterioration escalation) is started by
+    alerts from the S4 stream and is only observed through this API.
+    The workflow ID is propagated to every service as the correlation ID.
+servers:
+  - url: /orchestrator/v1
+paths:
+  /admissions:
+    post:
+      summary: Start WF-1 for a discharged patient
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/AdmissionRequest' } } }
+      responses:
+        '202':
+          description: Accepted; poll the workflow resource
+          headers:
+            Location: { schema: { type: string } }
+          content: { application/json: { schema: { $ref: '#/components/schemas/Workflow' } } }
+  /workflows:
+    get:
+      summary: Workflow monitor
+      parameters:
+        - { in: query, name: type, schema: { type: string, enum: [ADMISSION, ESCALATION] } }
+        - { in: query, name: status, schema: { $ref: '#/components/schemas/WorkflowStatus' } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200': { description: Newest first, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Workflow' } } } } }
+  /workflows/{workflowId}:
+    get:
+      summary: One workflow with its step log
+      parameters:
+        - { in: path, name: workflowId, required: true, schema: { type: string } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Workflow' } } } }
+        '404': { description: Not found }
+components:
+  schemas:
+    WorkflowStatus:
+      type: string
+      enum: [RUNNING, COMPLETED, COMPLETED_WITH_FLAGS, REJECTED, PENDING_COVERAGE, FAILED]
+    AdmissionRequest:
+      type: object
+      additionalProperties: false
+      required: [identifiantUnique, numeroSejour, condition, zone]
+      properties:
+        identifiantUnique: { type: string, description: CNAM insured identifier }
+        numeroSejour: { type: string, description: Hospital stay number in the legacy HIS }
+        condition: { type: string, enum: [HEART_FAILURE, COPD, DIABETES] }
+        zone: { type: string, enum: [TUNIS-NORD, TUNIS-SUD, ARIANA] }
+        phone: { type: string }
+        address: { type: string }
+        preferredLanguage: { type: string, enum: [ar, fr, en], default: fr }
+        caregiver:
+          type: object
+          additionalProperties: false
+          required: [name, relation, phone]
+          properties:
+            name: { type: string }
+            relation: { type: string }
+            phone: { type: string }
+    WorkflowStep:
+      type: object
+      properties:
+        seq: { type: integer }
+        name: { type: string }
+        service: { type: string }
+        protocol: { type: string, enum: [SOAP, REST, GraphQL, gRPC, internal] }
+        status: { type: string, enum: [RUNNING, DONE, FAILED, COMPENSATED, SKIPPED] }
+        attempts: { type: integer }
+        startedAt: { type: string, format: date-time }
+        endedAt: { type: string, format: date-time, nullable: true }
+        detail: { type: string, nullable: true }
+    Workflow:
+      type: object
+      properties:
+        workflowId: { type: string }
+        type: { type: string, enum: [ADMISSION, ESCALATION] }
+        status: { $ref: '#/components/schemas/WorkflowStatus' }
+        input: { type: object }
+        result: { type: object }
+        flags: { type: array, items: { type: string } }
+        error: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        steps: { type: array, items: { $ref: '#/components/schemas/WorkflowStep' } }

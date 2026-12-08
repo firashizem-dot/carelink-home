@@ -1,0 +1,7 @@
+**/node_modules
+**/*.db
+.local
+docs
+scripts
+**/__pycache__
+.git

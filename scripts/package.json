@@ -1,0 +1,14 @@
+{
+  "name": "homeward-e2e",
+  "version": "1.0.0",
+  "description": "HomeWard end-to-end acceptance tests",
+  "scripts": {
+    "e2e": "node e2e.mjs",
+    "chaos": "node e2e.mjs --chaos"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "^1.14.7",
+    "@grpc/proto-loader": "^0.8.1"
+  },
+  "private": true
+}

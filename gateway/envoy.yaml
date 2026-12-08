@@ -1,0 +1,121 @@
+# HomeWard API gateway (Envoy) - the single entry point for all outside traffic (CDC Part B).
+#   :8080  browser traffic: static web client, REST, SOAP, GraphQL, orchestrator API,
+#          and gRPC-Web (translated to native gRPC by the grpc_web filter).
+#   :9090  native gRPC over HTTP/2 for the home device kits (client and bidirectional streaming).
+# Services are only reachable on the private Docker network; nothing else publishes a port.
+# Envoy adds an x-request-id to every request (correlation in the access log and the services).
+admin:
+  address: { socket_address: { address: 127.0.0.1, port_value: 9901 } }
+
+static_resources:
+  listeners:
+    - name: edge_http
+      address: { socket_address: { address: 0.0.0.0, port_value: 8080 } }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: edge_http
+                codec_type: AUTO
+                generate_request_id: true
+                stream_idle_timeout: 0s   # alert feeds, live vitals and GraphQL subscriptions are long-lived
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                      log_format:
+                        json_format: { time: "%START_TIME%", method: "%REQ(:METHOD)%", path: "%REQ(:PATH)%", status: "%RESPONSE_CODE%",
+                          grpc_status: "%GRPC_STATUS%", upstream: "%UPSTREAM_CLUSTER%", ms: "%DURATION%", request_id: "%REQ(X-REQUEST-ID)%" }
+                route_config:
+                  name: edge
+                  virtual_hosts:
+                    - name: homeward
+                      domains: ["*"]
+                      routes:
+                        - match: { prefix: "/homeward.telemetry.v1.TelemetryHub/" }   # gRPC-Web from the browser
+                          route: { cluster: telemetry_hub, timeout: 0s }
+                        - match: { prefix: "/api/" }
+                          route: { cluster: homecare_portal, timeout: 15s }
+                        - match: { prefix: "/soap/" }
+                          route: { cluster: legacy_bridge, timeout: 15s }
+                        - match: { prefix: "/graphql" }
+                          route: { cluster: virtual_ward, timeout: 0s }               # SSE subscriptions
+                        - match: { prefix: "/orchestrator/" }
+                          route: { cluster: care_orchestrator, timeout: 15s }
+                        - match: { prefix: "/" }
+                          route: { cluster: web_client, timeout: 15s }
+                http_filters:
+                  - name: envoy.filters.http.grpc_web
+                    typed_config: { "@type": type.googleapis.com/envoy.extensions.filters.http.grpc_web.v3.GrpcWeb }
+                  - name: envoy.filters.http.router
+                    typed_config: { "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router }
+
+    - name: devices_grpc
+      address: { socket_address: { address: 0.0.0.0, port_value: 9090 } }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: devices_grpc
+                codec_type: HTTP2
+                generate_request_id: true
+                stream_idle_timeout: 0s
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                route_config:
+                  name: devices
+                  virtual_hosts:
+                    - name: hub
+                      domains: ["*"]
+                      routes:
+                        - match: { prefix: "/homeward.telemetry.v1.TelemetryHub/" }
+                          route: { cluster: telemetry_hub, timeout: 0s }
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config: { "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router }
+
+  clusters:
+    - name: legacy_bridge
+      type: STRICT_DNS
+      load_assignment:
+        cluster_name: legacy_bridge
+        endpoints: [{ lb_endpoints: [{ endpoint: { address: { socket_address: { address: legacy-bridge, port_value: 8081 } } } }] }]
+    - name: homecare_portal
+      type: STRICT_DNS
+      load_assignment:
+        cluster_name: homecare_portal
+        endpoints: [{ lb_endpoints: [{ endpoint: { address: { socket_address: { address: homecare-portal, port_value: 8082 } } } }] }]
+    - name: virtual_ward
+      type: STRICT_DNS
+      load_assignment:
+        cluster_name: virtual_ward
+        endpoints: [{ lb_endpoints: [{ endpoint: { address: { socket_address: { address: virtual-ward, port_value: 8083 } } } }] }]
+    - name: care_orchestrator
+      type: STRICT_DNS
+      load_assignment:
+        cluster_name: care_orchestrator
+        endpoints: [{ lb_endpoints: [{ endpoint: { address: { socket_address: { address: care-orchestrator, port_value: 8084 } } } }] }]
+    - name: telemetry_hub        # gRPC needs HTTP/2 to the upstream
+      type: STRICT_DNS
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          explicit_http_config: { http2_protocol_options: {} }
+      load_assignment:
+        cluster_name: telemetry_hub
+        endpoints: [{ lb_endpoints: [{ endpoint: { address: { socket_address: { address: telemetry-hub, port_value: 50051 } } } }] }]
+    - name: web_client
+      type: STRICT_DNS
+      load_assignment:
+        cluster_name: web_client
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: web-client
+                      port_value: 80 # web-client
