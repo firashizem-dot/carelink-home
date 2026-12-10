@@ -115,7 +115,7 @@ const certify = (cr) => crypto.createHmac('sha256', CERT_SECRET)
 
 function guard(headers, req, needsWrite) {
   const user = req.wsUser;
-  log('call', { user, correlationId: headers && headers.CorrelationId });
+  log('call', { user });
   if (!user) throw fault('NonAutorise', 'WS-Security UsernameToken manquant ou invalide', 401);
   if (needsWrite && !ACCOUNTS[user].canWrite) throw fault('NonAutorise', `Compte ${user} en lecture seule`, 403);
 }

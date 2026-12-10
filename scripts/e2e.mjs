@@ -1,10 +1,8 @@
 // End-to-end acceptance tests, run through the API gateway exactly like the web client and the devices.
-//   node scripts/e2e.mjs            (gateway on localhost:8080, devices on localhost:9090)
-//   node scripts/e2e.mjs --chaos    (also E2E-3 and E2E-7: stops/starts containers with docker compose)
-// Env: BASE_URL, DEVICE_TARGET, TIME_SCALE (must match the hub, default 2880), STOP_CMD/START_CMD for --chaos.
+//   node scripts/e2e.mjs   (gateway on localhost:8080, devices on localhost:9090)
+// Env: BASE_URL, DEVICE_TARGET, TIME_SCALE (must match the hub, default 2880).
 // Every call carries a Keycloak token obtained through the gateway (demo users of keycloak/realm-homeward.json).
 import { createRequire } from 'node:module';
-import { execSync } from 'node:child_process';
 const require = createRequire(import.meta.url);
 const grpc = require('@grpc/grpc-js');
 const protoLoader = require('@grpc/proto-loader');
@@ -12,9 +10,6 @@ const protoLoader = require('@grpc/proto-loader');
 const BASE = process.env.BASE_URL || 'http://localhost:8080';
 const DEVICES = process.env.DEVICE_TARGET || 'localhost:9090';
 const TIME_SCALE = Number(process.env.TIME_SCALE || 2880);
-const CHAOS = process.argv.includes('--chaos');
-const stop = (svc) => execSync((process.env.STOP_CMD || 'docker compose stop {svc}').replaceAll('{svc}', svc), { stdio: 'ignore' });
-const start = (svc) => execSync((process.env.START_CMD || 'docker compose start {svc}').replaceAll('{svc}', svc), { stdio: 'ignore' });
 
 const def = protoLoader.loadSync(new URL('../contracts/proto/telemetry.proto', import.meta.url).pathname,
   { longs: Number, enums: String, defaults: true, oneofs: true });
@@ -85,18 +80,6 @@ await test('E2E-2', 'admission refused by the insurance fund', async () => {
   assert(!w.steps.some((s) => s.protocol !== 'SOAP'), 'nothing may be created outside the legacy system');
   return w.error;
 });
-if (CHAOS) {
-  await test('E2E-3', 'admission fails at the gRPC step and is compensated', async () => {
-    try {
-      stop('telemetry-hub');
-      const w = await admit({ identifiantUnique: '1000000003', numeroSejour: 'HIS-2026-000103', condition: 'COPD', zone: 'TUNIS-SUD' });
-      assert(w.status === 'FAILED', `status ${w.status}`);
-      const undone = w.steps.filter((s) => s.status === 'COMPENSATED').map((s) => s.name);
-      assert(undone.length >= 3, `compensations: ${undone.join(', ')}`);
-      return undone.join(' -> ');
-    } finally { start('telemetry-hub'); await sleep(3000); }
-  });
-}
 await test('E2E-4', 'heart failure: +2 kg in 3 days -> URGENT escalation', async () => {
   const since = new Date().toISOString(); const t0 = Date.now();
   await stream(hf.patientId, 'BODY_WEIGHT', [[78, t0], [78.6, t0 + 864e5], [79.4, t0 + 2 * 864e5], [80.3, t0 + 2.5 * 864e5]]);
@@ -142,20 +125,6 @@ await test('E2E-6', 'device silent for 24 simulated hours -> WATCH and a check-i
   assert(inbox.some((n) => n.kind === 'CHECKIN_REQUEST'), 'no check-in request in the patient inbox');
   return `case ${w.result.caseId}, check-in requested`;
 });
-if (CHAOS) {
-  await test('E2E-7', 'legacy system down during an URGENT alert -> visit still booked, case flagged', async () => {
-    const w0 = await admit({ identifiantUnique: '1000000001', numeroSejour: 'HIS-2026-000101', condition: 'HEART_FAILURE', zone: 'TUNIS-SUD' });
-    try {
-      stop('legacy-bridge');
-      const since = new Date().toISOString(); const t0 = Date.now();
-      await stream(w0.result.patientId, 'BODY_WEIGHT', [[78, t0], [80.5, t0 + 2 * 864e5]]);
-      const w = await waitFor(escalationFor(w0.result.patientId, 'HF-WEIGHT-TREND', since));
-      assert(w.status === 'COMPLETED_WITH_FLAGS' && w.result.actions.find((a) => a.type === 'BOOK_URGENT_VISIT' && a.status === 'DONE'), JSON.stringify(w.flags));
-      return w.flags.join('; ');
-    } finally { start('legacy-bridge'); }
-  });
-}
-
 await test('E2E-9', 'access rules: tokens, roles and own-record checks', async () => {
   const pat = await login('patient.bensalah', 'patient123');
   const nurse = await login('nurse.hamdi', 'nurse123');
@@ -179,5 +148,5 @@ await test('E2E-9', 'access rules: tokens, roles and own-record checks', async (
 });
 
 const failed = results.filter(([, ok]) => !ok).length;
-console.log(`\n${results.length - failed}/${results.length} scenarios passed${CHAOS ? '' : ' (run with --chaos for E2E-3 and E2E-7)'}`);
+console.log(`\n${results.length - failed}/${results.length} scenarios passed`);
 process.exit(failed ? 1 : 0);

@@ -1,303 +1,348 @@
-// Business processes (CDC Part A). A tiny, explicit saga engine: every step is
-// persisted (status, attempts, duration), retried only when the error is
-// retryable, and paired with a compensation when it creates something.
+// The two business processes of the project (CDC Part A).
+//   WF-1 admission : SOAP (coverage) -> REST (patient, visits) -> GraphQL (episode) -> gRPC (monitoring)
+//   WF-2 escalation: gRPC (alert) -> SOAP (coverage) -> REST (urgent visit) -> GraphQL (case for the doctor)
+// Every step is saved in the database so the web client can show the progress.
 const crypto = require('node:crypto');
-const { ServiceError } = require('./clients');
 
+// CNAM chronic-condition code for each condition
 const APCI_CODE = { HEART_FAILURE: 'APCI-CARDIOPATHIE', COPD: 'APCI-INSUF-RESP', DIABETES: 'APCI-DIABETE' };
-const DEFAULT_PROTOCOL = { // used only if the ward board (S3) cannot be read
-  WATCH: { actions: ['REQUEST_CHECKIN'], maxResponseMinutes: 720 },
-  URGENT: { actions: ['BOOK_URGENT_VISIT', 'NOTIFY_CAREGIVER'], maxResponseMinutes: 240 },
-  CRITICAL: { actions: ['TELECONSULTATION_NOW', 'NOTIFY_CAREGIVER'], maxResponseMinutes: 15 },
-};
-const day = (x) => (x instanceof Date ? x.toISOString() : String(x)).slice(0, 10);
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const qs = (o) => new URLSearchParams(o).toString();
-const business = (msg) => new ServiceError('care-orchestrator', msg, { retryable: false, business: true });
 
-const Q = {
-  createEpisode: `mutation($i: CreateCareEpisodeInput!) { createCareEpisode(input: $i) { id
-      carePlan { samplingSeconds visitFrequencyPerWeek monitoringRules { ruleId metric type threshold windowSeconds severity description } }
-      careTeam { id role } } }`,
-  cancelEpisode: 'mutation($id: ID!) { cancelEpisode(id: $id, reason: "admission compensated") { id status } }',
-  publish: `mutation($id: ID!, $p: ID!, $s: PatientSummaryInput!) { activateEpisode(id: $id) { status }
-      updatePatientSummary(patientId: $p, input: $s) { updatedAt } }`,
-  openCases: 'query($p: ID!) { escalations(filter: { patientId: $p, status: OPEN }) { id severity ruleId } }',
-  attach: 'mutation($id: ID!, $a: String!) { updateEscalationCase(id: $id, input: { extraAlertId: $a }) { id alertIds } }',
-  episodeByPatient: `query($p: ID!) { episodeByPatient(patientId: $p) { id status condition zone authorizationNumber
-      carePlan { samplingSeconds referralDepartment escalationProtocol { severity actions maxResponseMinutes }
-        monitoringRules { ruleId metric type threshold windowSeconds severity description } }
-      careTeam { id role } } }`,
-  createCase: 'mutation($i: CreateEscalationCaseInput!) { createEscalationCase(input: $i) { id responseSeconds } }',
-};
+const toDay = (value) => (value instanceof Date ? value.toISOString() : String(value)).slice(0, 10);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function createEngine(db, clients, cfg, log) {
-  const { legacy, rest, gql, hub } = clients;
+  const { callSoap, callRest, callGraphql, callGrpc } = clients;
   const now = () => new Date().toISOString();
 
-  const save = (wf) => db.prepare(`UPDATE workflows SET status = ?, result = ?, flags = ?, error = ?, updatedAt = ? WHERE workflowId = ?`)
-    .run(wf.status, JSON.stringify(wf.result || {}), JSON.stringify(wf.flags), wf.error || null, now(), wf.id);
-
+  // ---------- saving workflows and steps ----------
   function start(type, input, alertId = null) {
-    const wf = { id: `${type === 'ADMISSION' ? 'WF1' : 'WF2'}-${crypto.randomUUID().slice(0, 8)}`, type, input, status: 'RUNNING',
-      seq: 0, flags: [], undo: [], pivot: false };
-    db.prepare('INSERT INTO workflows VALUES (?,?,?,?,?,?,?,?,?,?)').run(wf.id, type, 'RUNNING', JSON.stringify(input), '{}', '[]',
-      null, alertId, now(), now());
+    const prefix = type === 'ADMISSION' ? 'WF1' : 'WF2';
+    const wf = { id: prefix + '-' + crypto.randomUUID().slice(0, 8), type, input, stepCount: 0, flags: [] };
+    db.prepare('INSERT INTO workflows VALUES (?,?,?,?,?,?,?,?,?,?)')
+      .run(wf.id, type, 'RUNNING', JSON.stringify(input), '{}', '[]', null, alertId, now(), now());
     return wf;
   }
 
-  // Run one step: persisted, retried with exponential backoff when the error allows it.
-  async function step(wf, name, service, protocol, fn, { attempts = 3, detail } = {}) {
-    const seq = ++wf.seq;
-    db.prepare('INSERT INTO steps VALUES (?,?,?,?,?,?,?,?,?,?)').run(wf.id, seq, name, service, protocol, 'RUNNING', 0, now(), null, null);
-    const set = (status, n, d) => db.prepare('UPDATE steps SET status = ?, attempts = ?, endedAt = ?, detail = ? WHERE workflowId = ? AND seq = ?')
-      .run(status, n, status === 'RUNNING' ? null : now(), d ?? null, wf.id, seq);
-    for (let n = 1; ; n += 1) {
-      set('RUNNING', n);
-      try {
-        const out = await fn();
-        set('DONE', n, detail ? detail(out) : null);
-        return out;
-      } catch (e) {
-        if (!e.retryable || n >= attempts) { set('FAILED', n, e.message); throw e; }
-        await sleep(300 * 2 ** (n - 1));
-      }
-    }
+  function finish(wf, status, result, error = null) {
+    db.prepare('UPDATE workflows SET status = ?, result = ?, flags = ?, error = ?, updatedAt = ? WHERE workflowId = ?')
+      .run(status, JSON.stringify(result), JSON.stringify(wf.flags), error, now(), wf.id);
+    log('workflow finished', { workflowId: wf.id, status });
   }
-  const onUndo = (wf, name, service, protocol, fn) => wf.undo.push({ name, service, protocol, fn });
-  async function compensate(wf) {
-    for (const u of wf.undo.reverse()) {
-      const seq = ++wf.seq;
-      db.prepare('INSERT INTO steps VALUES (?,?,?,?,?,?,?,?,?,?)').run(wf.id, seq, `Undo: ${u.name}`, u.service, u.protocol, 'RUNNING', 1, now(), null, null);
-      try {
-        await u.fn();
-        db.prepare("UPDATE steps SET status = 'COMPENSATED', endedAt = ? WHERE workflowId = ? AND seq = ?").run(now(), wf.id, seq);
-      } catch (e) {
-        db.prepare("UPDATE steps SET status = 'FAILED', endedAt = ?, detail = ? WHERE workflowId = ? AND seq = ?").run(now(), e.message, wf.id, seq);
-        wf.flags.push(`compensation failed: ${u.name}`);
-      }
-    }
-  }
-  const finish = (wf, status, result, error) => { Object.assign(wf, { status, result, error }); save(wf); log('workflow finished', { workflowId: wf.id, status }); };
 
-  // ===================== WF-1: admission to the virtual ward =====================
+  // Runs one call to a service and records it as a step (name, service, protocol, status, detail).
+  async function step(wf, name, service, protocol, action, describe) {
+    wf.stepCount += 1;
+    const seq = wf.stepCount;
+    db.prepare('INSERT INTO steps VALUES (?,?,?,?,?,?,?,?,?,?)').run(wf.id, seq, name, service, protocol, 'RUNNING', 1, now(), null, null);
+    try {
+      const result = await action();
+      const detail = describe ? describe(result) : null;
+      db.prepare("UPDATE steps SET status = 'DONE', endedAt = ?, detail = ? WHERE workflowId = ? AND seq = ?").run(now(), detail, wf.id, seq);
+      return result;
+    } catch (error) {
+      db.prepare("UPDATE steps SET status = 'FAILED', endedAt = ?, detail = ? WHERE workflowId = ? AND seq = ?").run(now(), error.message, wf.id, seq);
+      throw error;
+    }
+  }
+
+  // ===================== WF-1: admit a patient leaving the hospital =====================
   async function admission(wf) {
-    const i = wf.input; const cid = wf.id;
-    const toRule = (r) => ({ ...r });
+    const input = wf.input;
     try {
-      // 1-3: read and request only, so a refusal leaves nothing to undo.
-      const { compteRendu: cr } = await step(wf, 'Get certified discharge summary', 'legacy-bridge', 'SOAP',
-        () => legacy('obtenirCompteRenduSortieCertifie', { identifiantUnique: i.identifiantUnique, numeroSejour: i.numeroSejour }, cid),
-        { detail: (o) => `${o.compteRendu.serviceHospitalier}; ${[].concat(o.compteRendu.diagnostics).map((d) => d.codeCIM10).join(', ')}` });
-      cr.diagnostics = [].concat(cr.diagnostics);
-      const canonical = [cr.numeroSejour, cr.assure.identifiantUnique, day(cr.dateSortie), cr.diagnostics.map((d) => d.codeCIM10).join(',')].join('|');
-      const expected = crypto.createHmac('sha256', cfg.certSecret).update(canonical).digest('hex');
-      if (cr.signature.empreinte !== expected) throw business('discharge summary signature is invalid');
+      // 1. SOAP: certified discharge summary from the hospital system
+      const summary = await step(wf, 'Compte rendu de sortie certifié', 'legacy-bridge', 'SOAP',
+        () => callSoap('obtenirCompteRenduSortieCertifie', { identifiantUnique: input.identifiantUnique, numeroSejour: input.numeroSejour }),
+        (r) => r.compteRendu.serviceHospitalier);
+      const report = summary.compteRendu;
+      report.diagnostics = [].concat(report.diagnostics);
 
-      const apci = await step(wf, 'Check APCI coverage', 'legacy-bridge', 'SOAP',
-        () => legacy('consulterStatutAPCI', { identifiantUnique: i.identifiantUnique, codeAffection: APCI_CODE[i.condition] }, cid),
-        { detail: (o) => `${o.statut}, ${o.tauxPriseEnCharge}%, rights ${o.droitsOuverts ? 'open' : 'closed'}` });
+      // "Certified" data: check the signature computed by the hospital system
+      const signedText = [report.numeroSejour, report.assure.identifiantUnique, toDay(report.dateSortie),
+        report.diagnostics.map((d) => d.codeCIM10).join(',')].join('|');
+      const expected = crypto.createHmac('sha256', cfg.certSecret).update(signedText).digest('hex');
+      if (report.signature.empreinte !== expected) throw new Error('discharge summary signature is invalid');
 
-      const periodStart = new Date(); const periodEnd = new Date(Date.now() + 30 * 864e5);
-      let ap = await step(wf, 'Request prior authorization (AP1)', 'legacy-bridge', 'SOAP',
-        () => legacy('demanderAccordPrealable', { identifiantUnique: i.identifiantUnique, typePriseEnCharge: 'HOSPITALISATION_A_DOMICILE',
-          codeAffection: APCI_CODE[i.condition], codeCIM10: cr.diagnostics[0].codeCIM10, dateDebut: day(periodStart), dateFin: day(periodEnd),
-          actes: [{ lettreCle: 'AMI', coefficient: 3, quantite: 12, nature: 'PROGRAMME' }, { lettreCle: 'V', coefficient: 1, quantite: 2, nature: 'PROGRAMME' }] }, cid),
-        { attempts: 1, detail: (o) => `${o.numeroAccord}: ${o.decision}` });
-      if (ap.decision === 'REFUSE') { finish(wf, 'REJECTED', { numeroAccord: ap.numeroAccord }, `coverage refused: ${ap.motif}`); return; }
-      for (let n = 0; ap.decision === 'EN_ETUDE' && n < 6; n += 1) {
+      // 2. SOAP: is the chronic condition recognised by CNAM?
+      const apci = await step(wf, 'Vérification APCI (CNAM)', 'legacy-bridge', 'SOAP',
+        () => callSoap('consulterStatutAPCI', { identifiantUnique: input.identifiantUnique, codeAffection: APCI_CODE[input.condition] }),
+        (r) => r.statut + ', ' + r.tauxPriseEnCharge + '%');
+
+      // 3. SOAP: ask CNAM for a prior authorization (30 days of home care)
+      let authorization = await step(wf, 'Demande d’accord préalable', 'legacy-bridge', 'SOAP',
+        () => callSoap('demanderAccordPrealable', {
+          identifiantUnique: input.identifiantUnique,
+          typePriseEnCharge: 'HOSPITALISATION_A_DOMICILE',
+          codeAffection: APCI_CODE[input.condition],
+          codeCIM10: report.diagnostics[0].codeCIM10,
+          dateDebut: toDay(new Date()),
+          dateFin: toDay(new Date(Date.now() + 30 * 86400000)),
+          actes: [
+            { lettreCle: 'AMI', coefficient: 3, quantite: 12, nature: 'PROGRAMME' },
+            { lettreCle: 'V', coefficient: 1, quantite: 2, nature: 'PROGRAMME' },
+          ],
+        }),
+        (r) => r.numeroAccord + ': ' + r.decision);
+
+      if (authorization.decision === 'REFUSE') {
+        return finish(wf, 'REJECTED', { numeroAccord: authorization.numeroAccord }, 'coverage refused: ' + authorization.motif);
+      }
+      // Under review: ask again every 1.5 s (at most 6 times)
+      for (let i = 0; i < 6 && authorization.decision === 'EN_ETUDE'; i++) {
         await sleep(1500);
-        ap = await step(wf, 'Poll authorization under review', 'legacy-bridge', 'SOAP',
-          () => legacy('consulterAccordPrealable', { numeroAccord: ap.numeroAccord }, cid), { detail: (o) => o.decision });
+        authorization = await step(wf, 'Suivi de l’accord en étude', 'legacy-bridge', 'SOAP',
+          () => callSoap('consulterAccordPrealable', { numeroAccord: authorization.numeroAccord }), (r) => r.decision);
       }
-      if (ap.decision === 'EN_ETUDE') { finish(wf, 'PENDING_COVERAGE', { numeroAccord: ap.numeroAccord }, 'authorization still under review'); return; }
-      if (ap.decision !== 'ACCORDE') { finish(wf, 'REJECTED', { numeroAccord: ap.numeroAccord }, `authorization ${ap.decision}`); return; }
-      onUndo(wf, 'Cancel prior authorization', 'legacy-bridge', 'SOAP',
-        () => legacy('annulerAccordPrealable', { numeroAccord: ap.numeroAccord, motif: 'Admission annulee (compensation)' }, cid));
-
-      // 4-6: create the patient in each service, each paired with its undo.
-      const patientId = crypto.randomUUID(); // generated here so a retried PUT is idempotent
-      await step(wf, 'Create portal profile', 'homecare-portal', 'REST', () => rest('PUT', `/patients/${patientId}`, {
-        identifiantUnique: i.identifiantUnique, firstName: cr.assure.prenom, lastName: cr.assure.nom, birthDate: day(cr.assure.dateNaissance),
-        zone: i.zone, preferredLanguage: i.preferredLanguage || 'fr', ...(i.phone ? { phone: i.phone } : {}), ...(i.address ? { address: i.address } : {}),
-      }, cid), { detail: () => patientId });
-      onUndo(wf, 'Deactivate portal profile', 'homecare-portal', 'REST', () => rest('PATCH', `/patients/${patientId}`, { status: 'INACTIVE' }, cid));
-      if (i.caregiver) {
-        await step(wf, 'Register caregiver', 'homecare-portal', 'REST', () => rest('POST', `/patients/${patientId}/caregivers`, i.caregiver, cid), { attempts: 1 });
+      if (authorization.decision === 'EN_ETUDE') {
+        return finish(wf, 'PENDING_COVERAGE', { numeroAccord: authorization.numeroAccord }, 'authorization still under review');
+      }
+      if (authorization.decision !== 'ACCORDE') {
+        return finish(wf, 'REJECTED', { numeroAccord: authorization.numeroAccord }, 'authorization ' + authorization.decision);
       }
 
-      const { createCareEpisode: ep } = await step(wf, 'Create care episode and plan', 'virtual-ward', 'GraphQL', () => gql(Q.createEpisode, { i: {
-        patientId, condition: i.condition, zone: i.zone, authorizationNumber: ap.numeroAccord, coverageRate: ap.tauxPriseEnCharge,
-        dischargeDiagnoses: cr.diagnostics.map((d) => ({ code: d.codeCIM10, label: d.libelle })) } }, cid), { attempts: 1, detail: (o) => o.createCareEpisode.id });
-      onUndo(wf, 'Cancel care episode', 'virtual-ward', 'GraphQL', () => gql(Q.cancelEpisode, { id: ep.id }, cid));
+      // 4. REST: create the patient in the portal
+      const patientId = crypto.randomUUID();
+      await step(wf, 'Création du dossier patient', 'homecare-portal', 'REST', () => callRest('PUT', '/patients/' + patientId, {
+        identifiantUnique: input.identifiantUnique,
+        firstName: report.assure.prenom,
+        lastName: report.assure.nom,
+        birthDate: toDay(report.assure.dateNaissance),
+        zone: input.zone,
+        preferredLanguage: 'fr',
+        ...(input.phone ? { phone: input.phone } : {}),
+      }), () => patientId);
 
-      await step(wf, 'Activate home monitoring', 'telemetry-hub', 'gRPC', () => hub('UpsertMonitoringProfile', {
-        patientId, insuredId: i.identifiantUnique, episodeId: ep.id, condition: i.condition, zone: i.zone, samplingSeconds: ep.carePlan.samplingSeconds,
-        rules: ep.carePlan.monitoringRules.map(toRule) }, cid), { detail: (o) => `${o.ruleCount} rules` });
-      onUndo(wf, 'Stop home monitoring', 'telemetry-hub', 'gRPC', () => hub('DeactivateMonitoringProfile', { patientId }, cid));
+      if (input.caregiver) {
+        await step(wf, 'Enregistrement de l’aidant', 'homecare-portal', 'REST',
+          () => callRest('POST', '/patients/' + patientId + '/caregivers', input.caregiver));
+      }
 
-      // 7 (pivot): book the installation and the first nurse visits. Idempotency keys make the step safe to retry.
-      const nurse = ep.careTeam.find((m) => m.role === 'NURSE');
-      const visits = await step(wf, 'Book installation and first nurse visits', 'homecare-portal', 'REST', async () => {
+      // 5. GraphQL: create the care episode (the care plan comes from the condition)
+      const created = await step(wf, 'Création de l’épisode de soins', 'virtual-ward', 'GraphQL', () => callGraphql(
+        `mutation($i: CreateCareEpisodeInput!) { createCareEpisode(input: $i) { id
+          carePlan { samplingSeconds monitoringRules { ruleId metric type threshold windowSeconds severity description } }
+          careTeam { id role } } }`,
+        { i: {
+          patientId,
+          condition: input.condition,
+          zone: input.zone,
+          authorizationNumber: authorization.numeroAccord,
+          coverageRate: authorization.tauxPriseEnCharge,
+          dischargeDiagnoses: report.diagnostics.map((d) => ({ code: d.codeCIM10, label: d.libelle })),
+        } }), (r) => r.createCareEpisode.id);
+      const episode = created.createCareEpisode;
+
+      // 6. gRPC: start monitoring the patient's vital signs with the plan's rules
+      await step(wf, 'Activation de la télésurveillance', 'telemetry-hub', 'gRPC', () => callGrpc('UpsertMonitoringProfile', {
+        patientId,
+        insuredId: input.identifiantUnique,
+        episodeId: episode.id,
+        condition: input.condition,
+        zone: input.zone,
+        samplingSeconds: episode.carePlan.samplingSeconds,
+        rules: episode.carePlan.monitoringRules,
+      }), (r) => r.ruleCount + ' règles de surveillance');
+
+      // 7. REST: book the device installation and the first two nurse visits
+      const nurse = episode.careTeam.find((member) => member.role === 'NURSE');
+      const visits = await step(wf, 'Planification des premières visites', 'homecare-portal', 'REST', async () => {
         const booked = [];
-        try {
-          const [tec] = await rest('GET', `/visit-slots?${qs({ zone: i.zone, type: 'DEVICE_INSTALLATION' })}`, undefined, cid);
-          if (!tec) throw business('no installation slot available');
-          booked.push(await rest('POST', '/visits', { patientId, type: 'DEVICE_INSTALLATION', slotId: tec.slotId, episodeId: ep.id,
-            authorizationNumber: ap.numeroAccord }, cid, { 'Idempotency-Key': `${wf.id}-install` }));
-          const from = new Date(Date.parse(tec.startAt) + 864e5); from.setUTCHours(0, 0, 0, 0);
-          const slots = await rest('GET', `/visit-slots?${qs({ zone: i.zone, type: 'NURSE_VISIT', staffId: nurse.id, from: from.toISOString() })}`, undefined, cid);
-          const firstPerDay = slots.filter((s, k) => k === slots.findIndex((x) => x.startAt.slice(0, 10) === s.startAt.slice(0, 10))).slice(0, 2);
-          for (const [k, s] of firstPerDay.entries()) {
-            booked.push(await rest('POST', '/visits', { patientId, type: 'NURSE_VISIT', slotId: s.slotId, episodeId: ep.id,
-              authorizationNumber: ap.numeroAccord }, cid, { 'Idempotency-Key': `${wf.id}-nurse-${k}` }));
-          }
-          return booked;
-        } catch (e) { // local compensation of a half-done step
-          await Promise.allSettled(booked.map((v) => rest('DELETE', `/visits/${v.visitId}`, undefined, cid)));
-          throw e;
+        const installSlots = await callRest('GET', '/visit-slots?zone=' + input.zone + '&type=DEVICE_INSTALLATION');
+        if (installSlots.length === 0) throw new Error('no installation slot available');
+        booked.push(await callRest('POST', '/visits', {
+          patientId, type: 'DEVICE_INSTALLATION', slotId: installSlots[0].slotId, episodeId: episode.id, authorizationNumber: authorization.numeroAccord,
+        }));
+
+        // Nurse visits start the day after the installation, one per day
+        const nextDay = new Date(Date.parse(installSlots[0].startAt) + 86400000);
+        nextDay.setUTCHours(0, 0, 0, 0);
+        const nurseSlots = await callRest('GET', '/visit-slots?zone=' + input.zone + '&type=NURSE_VISIT&staffId=' + nurse.id + '&from=' + encodeURIComponent(nextDay.toISOString()));
+        const usedDays = [];
+        for (const slot of nurseSlots) {
+          const day = slot.startAt.slice(0, 10);
+          if (usedDays.includes(day)) continue;
+          usedDays.push(day);
+          booked.push(await callRest('POST', '/visits', {
+            patientId, type: 'NURSE_VISIT', slotId: slot.slotId, episodeId: episode.id, authorizationNumber: authorization.numeroAccord,
+          }));
+          if (usedDays.length === 2) break;
         }
-      }, { detail: (o) => o.map((v) => `${v.type} ${v.scheduledAt.slice(0, 16)}`).join('; ') });
-      wf.pivot = true;
+        return booked;
+      }, (list) => list.length + ' visites planifiées');
 
-      // 8-9: forward only (retried, never compensated).
-      const age = Math.floor((Date.now() - Date.parse(day(cr.assure.dateNaissance))) / (365.25 * 864e5));
-      await step(wf, 'Publish patient to the ward board', 'virtual-ward', 'GraphQL', () => gql(Q.publish, { id: ep.id, p: patientId, s: {
-        displayName: `${cr.assure.prenom} ${cr.assure.nom}`, age, zone: i.zone, coverageStatus: `${ap.decision} ${ap.tauxPriseEnCharge}% (${ap.numeroAccord})`,
-        nextVisitAt: visits[0].scheduledAt } }, cid), { attempts: 5 });
-      try {
-        await step(wf, 'Send welcome message', 'homecare-portal', 'REST', () => rest('POST', `/patients/${patientId}/notifications`, {
-          audience: 'PATIENT', kind: 'WELCOME', text: `Welcome to HomeWard. Your device kit will be installed on ${visits[0].scheduledAt.slice(0, 16).replace('T', ' ')} UTC.` }, cid), { attempts: 1 });
-      } catch (e) { wf.flags.push('welcome message not sent'); }
+      // 8. GraphQL: activate the episode and publish the patient on the doctors' board
+      const age = Math.floor((Date.now() - Date.parse(toDay(report.assure.dateNaissance))) / (365.25 * 86400000));
+      await step(wf, 'Publication sur le tableau de bord', 'virtual-ward', 'GraphQL', () => callGraphql(
+        `mutation($id: ID!, $p: ID!, $s: PatientSummaryInput!) {
+          activateEpisode(id: $id) { status }
+          updatePatientSummary(patientId: $p, input: $s) { updatedAt } }`,
+        { id: episode.id, p: patientId, s: {
+          displayName: report.assure.prenom + ' ' + report.assure.nom,
+          age,
+          zone: input.zone,
+          coverageStatus: authorization.decision + ' ' + authorization.tauxPriseEnCharge + '% (' + authorization.numeroAccord + ')',
+          nextVisitAt: visits[0].scheduledAt,
+        } }));
 
-      finish(wf, wf.flags.length ? 'COMPLETED_WITH_FLAGS' : 'COMPLETED', {
-        patientId, episodeId: ep.id, numeroAccord: ap.numeroAccord, coverageRate: ap.tauxPriseEnCharge, apciStatus: apci.statut,
+      // 9. REST: welcome message in the patient's inbox
+      await step(wf, 'Message de bienvenue', 'homecare-portal', 'REST', () => callRest('POST', '/patients/' + patientId + '/notifications', {
+        audience: 'PATIENT',
+        kind: 'WELCOME',
+        text: 'Bienvenue sur HomeWard. Votre kit sera installé le ' + visits[0].scheduledAt.slice(0, 16).replace('T', ' ') + ' (UTC).',
+      }));
+
+      finish(wf, 'COMPLETED', {
+        patientId,
+        episodeId: episode.id,
+        numeroAccord: authorization.numeroAccord,
+        apciStatus: apci.statut,
         visits: visits.map((v) => ({ visitId: v.visitId, type: v.type, scheduledAt: v.scheduledAt })),
-        simulatorCommand: `docker compose run --rm simulator --patient ${patientId} --kit ${i.condition}`,
       });
-    } catch (e) {
-      log('admission failed', { workflowId: wf.id, error: e.message });
-      if (!wf.pivot) await compensate(wf);
-      finish(wf, e.business && !wf.undo.length ? 'REJECTED' : 'FAILED', {}, e.message);
+    } catch (error) {
+      log('admission failed', { workflowId: wf.id, error: error.message });
+      finish(wf, 'FAILED', {}, error.message);
     }
   }
 
-  // ===================== WF-2: deterioration escalation =====================
+  // ===================== WF-2: react to a critical vital sign =====================
+  const SEVERITY_RANK = { WATCH: 1, URGENT: 2, CRITICAL: 3 };
+
   async function escalation(wf) {
-    const a = wf.input; const cid = wf.id; const flags = wf.flags; const actions = [];
+    const alert = wf.input;
+    const actions = []; // what was done, shown on the doctor's case
     try {
-      // Correlate: an alert joins an open case of the same rule, or of the same or higher severity,
-      // so one deterioration does not book several urgent visits. A more severe alert escalates.
-      const RANK = { WATCH: 1, URGENT: 2, CRITICAL: 3 };
-      await step(wf, 'Receive alert', 'telemetry-hub', 'gRPC', async () => a,
-        { attempts: 1, detail: () => `${a.severity} ${a.ruleId}: ${a.observedValue} (SubscribeAlerts stream)` });
-      const { escalations: open } = await step(wf, 'Look for an open case to join', 'virtual-ward', 'GraphQL',
-        () => gql(Q.openCases, { p: a.patientId }, cid), { detail: (o) => `${o.escalations.length} open` });
-      const match = open.find((c) => c.ruleId === a.ruleId) || open.find((c) => RANK[c.severity] >= RANK[a.severity]);
-      if (match) {
-        await step(wf, 'Attach alert to the open case', 'virtual-ward', 'GraphQL', () => gql(Q.attach, { id: match.id, a: a.alertId }, cid), { detail: () => match.id });
-        await step(wf, 'Acknowledge alert', 'telemetry-hub', 'gRPC', () => hub('AcknowledgeAlert', { alertId: a.alertId, caseId: match.id, actor: 'care-orchestrator' }, cid));
-        finish(wf, 'COMPLETED', { caseId: match.id, attachedToExistingCase: true });
-        return;
+      // 1. gRPC: the alert arrived on the SubscribeAlerts stream
+      await step(wf, 'Réception de l’alerte', 'telemetry-hub', 'gRPC', async () => alert,
+        () => alert.severity + ' ' + alert.ruleId + ': ' + alert.observedValue);
+
+      // 2. GraphQL: is there already an open case for this patient?
+      const open = await step(wf, 'Recherche d’un cas ouvert', 'virtual-ward', 'GraphQL', () => callGraphql(
+        'query($p: ID!) { escalations(filter: { patientId: $p, status: OPEN }) { id severity ruleId } }', { p: alert.patientId }),
+      (r) => r.escalations.length + ' cas ouvert(s)');
+      const sameProblem = open.escalations.find((c) => c.ruleId === alert.ruleId || SEVERITY_RANK[c.severity] >= SEVERITY_RANK[alert.severity]);
+      if (sameProblem) {
+        // Same problem: add the alert to that case instead of booking a second urgent visit
+        await step(wf, 'Rattachement au cas ouvert', 'virtual-ward', 'GraphQL', () => callGraphql(
+          'mutation($id: ID!, $a: String!) { updateEscalationCase(id: $id, input: { extraAlertId: $a }) { id } }', { id: sameProblem.id, a: alert.alertId }));
+        await step(wf, 'Accusé de réception de l’alerte', 'telemetry-hub', 'gRPC',
+          () => callGrpc('AcknowledgeAlert', { alertId: alert.alertId, caseId: sameProblem.id, actor: 'care-orchestrator' }));
+        return finish(wf, 'COMPLETED', { caseId: sameProblem.id, attachedToExistingCase: true });
       }
 
-      let ep = null;
-      try {
-        ({ episodeByPatient: ep } = await step(wf, 'Load care protocol', 'virtual-ward', 'GraphQL', () => gql(Q.episodeByPatient, { p: a.patientId }, cid),
-          { detail: (o) => (o.episodeByPatient ? `episode ${o.episodeByPatient.status}` : 'no episode') }));
-      } catch (e) { flags.push('ward board unavailable: default protocol used'); }
-      if (ep === null && !flags.length) throw business(`no episode for patient ${a.patientId}`);
-      const protocol = (ep && ep.carePlan.escalationProtocol.find((s) => s.severity === a.severity)) || DEFAULT_PROTOCOL[a.severity];
-      const patient = await step(wf, 'Read patient profile', 'homecare-portal', 'REST', () => rest('GET', `/patients/${a.patientId}`, undefined, cid));
-      const physician = ((ep && ep.careTeam) || []).find((m) => m.role === 'COORDINATING_PHYSICIAN') || { id: 'PHY-01' };
-      const zone = (ep && ep.zone) || patient.zone;
-      const authorization = ep && ep.authorizationNumber;
+      // 3. GraphQL + REST: load the patient's episode and profile
+      const found = await step(wf, 'Lecture de l’épisode de soins', 'virtual-ward', 'GraphQL', () => callGraphql(
+        `query($p: ID!) { episodeByPatient(patientId: $p) { id zone authorizationNumber
+          carePlan { referralDepartment } careTeam { id role } } }`, { p: alert.patientId }));
+      const episode = found.episodeByPatient;
+      if (!episode) throw new Error('no care episode for patient ' + alert.patientId);
+      const patient = await step(wf, 'Lecture du dossier patient', 'homecare-portal', 'REST', () => callRest('GET', '/patients/' + alert.patientId));
 
-      // The protocol is data: each action name maps to one protocol call.
-      const ACTIONS = {
-        async REQUEST_CHECKIN() {
-          const n = await step(wf, 'Ask the patient for a check-in', 'homecare-portal', 'REST', () => rest('POST', `/patients/${a.patientId}/notifications`,
-            { audience: 'PATIENT', kind: 'CHECKIN_REQUEST', text: `Please complete a symptom check-in (${a.message}).` }, cid), { attempts: 1 });
-          return { status: 'DONE', reference: n.notificationId };
-        },
-        async CHECK_COVERAGE() {
-          try {
-            const ap = await step(wf, 'Check prior authorization', 'legacy-bridge', 'SOAP', () => legacy('consulterAccordPrealable', { numeroAccord: authorization }, cid),
-              { detail: (o) => o.decision });
-            if (ap.decision !== 'ACCORDE') { flags.push(`coverage to regularize: authorization ${ap.decision}`); return { status: 'FLAGGED', reference: authorization }; }
-            const av = await step(wf, 'Request amendment for an urgent nursing act', 'legacy-bridge', 'SOAP', () => legacy('demanderAvenantAccord', {
-              numeroAccord: authorization, actes: [{ lettreCle: 'AMI', coefficient: 3, quantite: 1, nature: 'URGENT' }], motif: `${a.ruleId}: ${a.message}` }, cid),
-            { attempts: 1, detail: (o) => `${o.numeroAvenant}: ${o.decision}` });
-            if (av.decision !== 'ACCORDE') flags.push('coverage to regularize: amendment refused');
-            return { status: av.decision === 'ACCORDE' ? 'DONE' : 'FLAGGED', reference: av.numeroAvenant };
-          } catch (e) { // patient safety first: care goes ahead, coverage is regularized later
-            flags.push('coverage to regularize: legacy system unavailable');
-            return { status: 'FLAGGED', detail: e.message };
-          }
-        },
-        async BOOK_URGENT_VISIT() {
-          const v = await step(wf, 'Book urgent nurse visit', 'homecare-portal', 'REST', async () => {
-            const [slot] = await rest('GET', `/visit-slots?${qs({ zone, type: 'NURSE_VISIT' })}`, undefined, cid);
-            if (!slot) throw business('no nurse slot available');
-            if (Date.parse(slot.startAt) > Date.now() + protocol.maxResponseMinutes * 60000) flags.push('first nurse slot is later than the protocol delay');
-            return rest('POST', '/visits', { patientId: a.patientId, type: 'NURSE_VISIT', slotId: slot.slotId, priority: 'URGENT',
-              episodeId: ep ? ep.id : undefined, authorizationNumber: authorization || undefined, notes: a.message }, cid, { 'Idempotency-Key': `${a.alertId}-visit` });
-          }, { detail: (o) => `${o.visitId} ${o.staffId} ${o.scheduledAt.slice(0, 16)}` });
-          return { status: 'DONE', reference: v.visitId, detail: v.scheduledAt };
-        },
-        async REQUEST_READMISSION() {
-          const r = await step(wf, 'Request a hospital bed', 'legacy-bridge', 'SOAP', () => legacy('demanderReadmission', {
-            identifiantUnique: patient.identifiantUnique, serviceHospitalier: (ep && ep.carePlan.referralDepartment) || 'Urgences',
-            motif: a.message, niveauUrgence: 'CRITIQUE' }, cid), { attempts: 1, detail: (o) => `${o.numeroReservation} ${o.serviceHospitalier}` });
-          return { status: 'DONE', reference: r.numeroReservation, detail: r.heurePrevue };
-        },
-        async TELECONSULTATION_NOW() {
-          const v = await step(wf, 'Start teleconsultation now', 'homecare-portal', 'REST', () => rest('POST', '/visits', { patientId: a.patientId,
-            type: 'TELECONSULTATION', staffId: physician.id, priority: 'URGENT', episodeId: ep ? ep.id : undefined, notes: a.message }, cid,
-          { 'Idempotency-Key': `${a.alertId}-tele` }), { detail: (o) => o.visitId });
-          return { status: 'DONE', reference: v.visitId };
-        },
-        async NOTIFY_CAREGIVER() {
-          const n = await step(wf, 'Notify caregiver', 'homecare-portal', 'REST', () => rest('POST', `/patients/${a.patientId}/notifications`,
-            { audience: 'CAREGIVER', kind: 'ALERT', text: `${a.severity}: ${a.message}. The care team is acting.` }, cid), { attempts: 1 });
-          return { status: 'DONE', reference: n.notificationId };
-        },
-      };
-      for (const name of protocol.actions) {
-        try { actions.push({ type: name, ...(await ACTIONS[name]()) }); } catch (e) {
-          actions.push({ type: name, status: 'FAILED', detail: e.message });
-          flags.push(`${name} failed: manual follow-up required`);
+      // 4. The actions depend on how serious the alert is
+      async function doAction(type, action) {
+        try {
+          const reference = await action();
+          actions.push({ type, status: 'DONE', reference });
+        } catch (error) {
+          actions.push({ type, status: 'FAILED', detail: error.message });
+          wf.flags.push(type + ' failed: manual follow-up required');
         }
       }
 
-      if (!ep) throw new ServiceError('virtual-ward', 'case not opened: ward board unavailable (alert will be replayed)');
-      const { createEscalationCase: kase } = await step(wf, 'Open escalation case', 'virtual-ward', 'GraphQL', () => gql(Q.createCase, { i: {
-        episodeId: ep.id, alertId: a.alertId, ruleId: a.ruleId, metric: a.metric, severity: a.severity, observedValue: a.observedValue,
-        message: a.message, alertRaisedAt: new Date(a.raisedAtMs).toISOString(), actions, flags } }, cid), { detail: (o) => o.createEscalationCase.id });
-      await step(wf, 'Acknowledge alert', 'telemetry-hub', 'gRPC', () => hub('AcknowledgeAlert', { alertId: a.alertId, caseId: kase.id, actor: 'care-orchestrator' }, cid));
-      if (a.severity !== 'WATCH') {
-        await step(wf, 'Intensify monitoring', 'telemetry-hub', 'gRPC', () => hub('UpsertMonitoringProfile', { patientId: a.patientId, episodeId: ep.id,
-          condition: ep.condition, zone, samplingSeconds: Math.max(1, Math.floor(ep.carePlan.samplingSeconds / 2)), rules: ep.carePlan.monitoringRules }, cid),
-        { detail: (o) => o.message });
+      if (alert.severity === 'WATCH') {
+        await doAction('REQUEST_CHECKIN', async () => {
+          const n = await step(wf, 'Demande de bilan au patient', 'homecare-portal', 'REST', () => callRest('POST', '/patients/' + alert.patientId + '/notifications',
+            { audience: 'PATIENT', kind: 'CHECKIN_REQUEST', text: 'Merci de remplir votre bilan du jour (' + alert.message + ').' }));
+          return n.notificationId;
+        });
       }
-      finish(wf, flags.length ? 'COMPLETED_WITH_FLAGS' : 'COMPLETED', { caseId: kase.id, actions });
-    } catch (e) {
-      log('escalation failed', { workflowId: wf.id, error: e.message });
-      finish(wf, 'FAILED', { actions }, e.message); // the alert stays NEW in the hub and is replayed later
+
+      if (alert.severity === 'URGENT') {
+        // SOAP: check that the CNAM authorization is still valid
+        await doAction('CHECK_COVERAGE', async () => {
+          const auth = await step(wf, 'Vérification de l’accord CNAM', 'legacy-bridge', 'SOAP',
+            () => callSoap('consulterAccordPrealable', { numeroAccord: episode.authorizationNumber }), (r) => r.decision);
+          if (auth.decision !== 'ACCORDE') wf.flags.push('coverage to regularize: authorization ' + auth.decision);
+          return episode.authorizationNumber;
+        });
+        // REST: book the first free nurse slot as an urgent visit
+        await doAction('BOOK_URGENT_VISIT', async () => {
+          const visit = await step(wf, 'Réservation d’une visite urgente', 'homecare-portal', 'REST', async () => {
+            const slots = await callRest('GET', '/visit-slots?zone=' + episode.zone + '&type=NURSE_VISIT');
+            if (slots.length === 0) throw new Error('no nurse slot available');
+            return callRest('POST', '/visits', {
+              patientId: alert.patientId, type: 'NURSE_VISIT', slotId: slots[0].slotId, priority: 'URGENT',
+              episodeId: episode.id, authorizationNumber: episode.authorizationNumber || undefined, notes: alert.message,
+            });
+          }, (v) => v.staffId + ' ' + v.scheduledAt.slice(0, 16));
+          return visit.visitId;
+        });
+      }
+
+      if (alert.severity === 'CRITICAL') {
+        // SOAP: reserve a hospital bed
+        await doAction('REQUEST_READMISSION', async () => {
+          const bed = await step(wf, 'Réservation d’un lit', 'legacy-bridge', 'SOAP', () => callSoap('demanderReadmission', {
+            identifiantUnique: patient.identifiantUnique,
+            serviceHospitalier: episode.carePlan.referralDepartment || 'Urgences',
+            motif: alert.message,
+            niveauUrgence: 'CRITIQUE',
+          }), (r) => r.numeroReservation);
+          return bed.numeroReservation;
+        });
+        // REST: immediate teleconsultation with the coordinating physician
+        await doAction('TELECONSULTATION_NOW', async () => {
+          const physician = episode.careTeam.find((m) => m.role === 'COORDINATING_PHYSICIAN') || { id: 'PHY-01' };
+          const visit = await step(wf, 'Téléconsultation immédiate', 'homecare-portal', 'REST', () => callRest('POST', '/visits', {
+            patientId: alert.patientId, type: 'TELECONSULTATION', staffId: physician.id, priority: 'URGENT', episodeId: episode.id, notes: alert.message,
+          }));
+          return visit.visitId;
+        });
+      }
+
+      if (alert.severity !== 'WATCH') {
+        await doAction('NOTIFY_CAREGIVER', async () => {
+          const n = await step(wf, 'Information de l’aidant', 'homecare-portal', 'REST', () => callRest('POST', '/patients/' + alert.patientId + '/notifications',
+            { audience: 'CAREGIVER', kind: 'ALERT', text: alert.severity + ' : ' + alert.message + '. L\'équipe soignante intervient.' }));
+          return n.notificationId;
+        });
+      }
+
+      // 5. GraphQL: open the case shown on the doctor's dashboard
+      const opened = await step(wf, 'Ouverture du cas d’urgence', 'virtual-ward', 'GraphQL', () => callGraphql(
+        'mutation($i: CreateEscalationCaseInput!) { createEscalationCase(input: $i) { id } }',
+        { i: {
+          episodeId: episode.id,
+          alertId: alert.alertId,
+          ruleId: alert.ruleId,
+          metric: alert.metric,
+          severity: alert.severity,
+          observedValue: alert.observedValue,
+          message: alert.message,
+          alertRaisedAt: new Date(alert.raisedAtMs).toISOString(),
+          actions,
+          flags: wf.flags,
+        } }), (r) => r.createEscalationCase.id);
+      const caseId = opened.createEscalationCase.id;
+
+      // 6. gRPC: tell the hub the alert is taken care of
+      await step(wf, 'Accusé de réception de l’alerte', 'telemetry-hub', 'gRPC',
+        () => callGrpc('AcknowledgeAlert', { alertId: alert.alertId, caseId, actor: 'care-orchestrator' }));
+
+      finish(wf, wf.flags.length ? 'COMPLETED_WITH_FLAGS' : 'COMPLETED', { caseId, actions });
+    } catch (error) {
+      log('escalation failed', { workflowId: wf.id, error: error.message });
+      finish(wf, 'FAILED', { actions }, error.message);
     }
   }
 
-  // Alerts for one patient are handled one at a time; an alert already handled is skipped.
-  const queues = new Map();
+  // Alerts are handled one after the other, so two alerts for the same problem
+  // cannot open two cases at the same time.
+  let queue = Promise.resolve();
   function onAlert(alert) {
-    const done = db.prepare("SELECT workflowId FROM workflows WHERE alertId = ? AND status != 'FAILED'").get(alert.alertId);
-    if (done) return;
-    const prev = queues.get(alert.patientId) || Promise.resolve();
-    const next = prev.then(() => {
-      if (db.prepare("SELECT 1 FROM workflows WHERE alertId = ? AND status != 'FAILED'").get(alert.alertId)) return null;
-      return escalation(start('ESCALATION', alert, alert.alertId));
-    }).catch((e) => log('queue error', { error: e.message }));
-    queues.set(alert.patientId, next);
+    queue = queue.then(async () => {
+      const alreadyHandled = db.prepare("SELECT 1 FROM workflows WHERE alertId = ? AND status != 'FAILED'").get(alert.alertId);
+      if (alreadyHandled) return;
+      await escalation(start('ESCALATION', alert, alert.alertId));
+    }).catch((error) => log('alert handling error', { error: error.message }));
   }
 
   return { start, admission, onAlert };

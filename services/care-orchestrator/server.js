@@ -1,6 +1,6 @@
-// S5 - Care Pathway Orchestrator (CDC Part A). The only component that calls
-// several services. WF-1 is started through its REST API; WF-2 is started by
-// alerts arriving on a long-lived gRPC stream from the telemetry hub.
+// S5 - Orchestrator (CDC Part A): the only service that calls the four others.
+// WF-1 (admission) is started through this REST API; WF-2 (escalation) is started
+// by alerts arriving on a gRPC stream from the telemetry hub.
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const express = require('express');
@@ -50,8 +50,8 @@ const view = (w) => w && {
   app.use(OpenApiValidator.middleware({ apiSpec: cfg.openapiPath, validateRequests: true, validateResponses: false, validateSecurity: false }));
   app.post('/orchestrator/v1/admissions', (req, res) => {
     const wf = engine.start('ADMISSION', req.body);
-    log('admission requested', { workflowId: wf.id, correlationId: req.get('x-request-id') || '-' });
-    engine.admission(wf); // asynchronous saga; the client polls the workflow resource
+    log('admission requested', { workflowId: wf.id });
+    engine.admission(wf); // runs in the background; the client reads GET /workflows/{id} to follow it
     res.status(202).location(`/orchestrator/v1/workflows/${wf.id}`).json(view(db.prepare('SELECT * FROM workflows WHERE workflowId = ?').get(wf.id)));
   });
   app.get('/orchestrator/v1/workflows', (req, res) => {
@@ -69,5 +69,9 @@ const view = (w) => w && {
   });
   app.listen(cfg.port, () => log(`orchestrator API on :${cfg.port}/orchestrator/v1`));
 
-  clients.onAlerts((alert) => { log('alert received', { alertId: alert.alertId, severity: alert.severity, ruleId: alert.ruleId }); engine.onAlert(alert); }, log);
+  // WF-2 starts each time the telemetry hub pushes an alert on the gRPC stream
+  clients.listenToAlerts((alert) => {
+    log('alert received', { alertId: alert.alertId, severity: alert.severity, ruleId: alert.ruleId });
+    engine.onAlert(alert);
+  }, log);
 })().catch((e) => { log('startup failed', { error: e.message }); process.exit(1); });

@@ -9,7 +9,6 @@ const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { createYoga, createSchema, createPubSub, filter, pipe } = require('graphql-yoga');
 const { GraphQLError } = require('graphql');
-const DataLoader = require('dataloader');
 
 const PORT = Number(process.env.PORT || 8083);
 const SDL = process.env.SDL_PATH || path.join(__dirname, '../../contracts/graphql/virtual-ward.graphqls');
@@ -47,23 +46,23 @@ const PROTOCOL = [
   { severity: 'URGENT', actions: ['CHECK_COVERAGE', 'BOOK_URGENT_VISIT', 'NOTIFY_CAREGIVER'], maxResponseMinutes: 240 },
   { severity: 'CRITICAL', actions: ['REQUEST_READMISSION', 'TELECONSULTATION_NOW', 'NOTIFY_CAREGIVER'], maxResponseMinutes: 15 },
 ];
-const MISSING = rule('ALL-MISSING-24H', 'ANY', 'MISSING_DATA', 0, DAY, 'WATCH', 'No reading for 24 h');
+const MISSING = rule('ALL-MISSING-24H', 'ANY', 'MISSING_DATA', 0, DAY, 'WATCH', 'Aucune mesure depuis 24 h');
 const TEMPLATES = {
-  HEART_FAILURE: { goals: ['Stable weight (within 2 kg)', 'No breathlessness at rest', 'Diuretic adherence'],
+  HEART_FAILURE: { goals: ['Poids stable (à 2 kg près)', 'Pas d’essoufflement au repos', 'Prise régulière du diurétique'],
     visitFrequencyPerWeek: 3, referralDepartment: 'Cardiologie', rules: [
-      rule('HF-WEIGHT-TREND', 'BODY_WEIGHT', 'TREND_RISE', 2, 3 * DAY, 'URGENT', 'Weight +2 kg within 3 days'),
-      rule('HF-HR-HIGH', 'HEART_RATE', 'SUSTAINED_ABOVE', 120, 600, 'URGENT', 'Heart rate above 120 bpm for 10 min'),
-      rule('HF-SBP-LOW', 'SYSTOLIC_BP', 'THRESHOLD_BELOW', 90, 0, 'CRITICAL', 'Systolic BP below 90 mmHg'), MISSING] },
-  COPD: { goals: ['SpO2 88-92% on prescribed oxygen', 'No exacerbation needing readmission'],
+      rule('HF-WEIGHT-TREND', 'BODY_WEIGHT', 'TREND_RISE', 2, 3 * DAY, 'URGENT', 'Poids +2 kg en 3 jours'),
+      rule('HF-HR-HIGH', 'HEART_RATE', 'SUSTAINED_ABOVE', 120, 600, 'URGENT', 'Fréquence cardiaque > 120/min pendant 10 min'),
+      rule('HF-SBP-LOW', 'SYSTOLIC_BP', 'THRESHOLD_BELOW', 90, 0, 'CRITICAL', 'Tension systolique < 90 mmHg'), MISSING] },
+  COPD: { goals: ['SpO2 entre 88 et 92 % sous oxygène', 'Pas d’exacerbation nécessitant une réhospitalisation'],
     visitFrequencyPerWeek: 2, referralDepartment: 'Pneumologie', rules: [
-      rule('COPD-SPO2-SUSTAINED', 'SPO2', 'SUSTAINED_BELOW', 88, 600, 'URGENT', 'SpO2 below 88% for 10 min'),
-      rule('COPD-SPO2-CRITICAL', 'SPO2', 'THRESHOLD_BELOW', 85, 0, 'CRITICAL', 'SpO2 below 85%'),
-      rule('COPD-RR-HIGH', 'RESPIRATORY_RATE', 'SUSTAINED_ABOVE', 25, 600, 'URGENT', 'Respiratory rate above 25/min for 10 min'), MISSING] },
-  DIABETES: { goals: ['Glucose 70-180 mg/dL most of the day', 'No severe hypoglycaemia'],
+      rule('COPD-SPO2-SUSTAINED', 'SPO2', 'SUSTAINED_BELOW', 88, 600, 'URGENT', 'SpO2 < 88 % pendant 10 min'),
+      rule('COPD-SPO2-CRITICAL', 'SPO2', 'THRESHOLD_BELOW', 85, 0, 'CRITICAL', 'SpO2 < 85 %'),
+      rule('COPD-RR-HIGH', 'RESPIRATORY_RATE', 'SUSTAINED_ABOVE', 25, 600, 'URGENT', 'Fréquence respiratoire > 25/min pendant 10 min'), MISSING] },
+  DIABETES: { goals: ['Glycémie entre 70 et 180 mg/dL', 'Pas d’hypoglycémie sévère'],
     visitFrequencyPerWeek: 2, referralDepartment: 'Endocrinologie', rules: [
-      rule('DIAB-HYPO', 'GLUCOSE', 'THRESHOLD_BELOW', 70, 0, 'URGENT', 'Glucose below 70 mg/dL'),
-      rule('DIAB-HYPO-SEVERE', 'GLUCOSE', 'THRESHOLD_BELOW', 54, 0, 'CRITICAL', 'Glucose below 54 mg/dL'),
-      rule('DIAB-HYPER', 'GLUCOSE', 'THRESHOLD_ABOVE', 300, 0, 'WATCH', 'Glucose above 300 mg/dL'), MISSING] },
+      rule('DIAB-HYPO', 'GLUCOSE', 'THRESHOLD_BELOW', 70, 0, 'URGENT', 'Glycémie < 70 mg/dL'),
+      rule('DIAB-HYPO-SEVERE', 'GLUCOSE', 'THRESHOLD_BELOW', 54, 0, 'CRITICAL', 'Glycémie < 54 mg/dL'),
+      rule('DIAB-HYPER', 'GLUCOSE', 'THRESHOLD_ABOVE', 300, 0, 'WATCH', 'Glycémie > 300 mg/dL'), MISSING] },
 };
 
 // ---------- row mappers ----------
@@ -84,23 +83,12 @@ const setEpisode = (id, fields) => {
 };
 const RISK_ORDER = { LOW: 0, MEDIUM: 1, HIGH: 2 };
 
-// DataLoaders batch the per-episode lookups of a list query (avoids N+1 queries).
-const loaders = () => ({
-  team: new DataLoader(async (ids) => {
-    const rows = db.prepare(`SELECT et.episodeId, t.* FROM episode_team et JOIN team t ON t.id = et.memberId
-      WHERE et.episodeId IN (${ids.map(() => '?').join(',')})`).all(...ids);
-    return ids.map((id) => rows.filter((r) => r.episodeId === id));
-  }),
-  cases: new DataLoader(async (ids) => {
-    const rows = db.prepare(`SELECT * FROM cases WHERE episodeId IN (${ids.map(() => '?').join(',')}) ORDER BY openedAt DESC`).all(...ids);
-    return ids.map((id) => rows.filter((r) => r.episodeId === id).map(toCase));
-  }),
-});
-
 const resolvers = {
+  // Nested fields of an episode: GraphQL calls these only when the client asks for them
   CareEpisode: {
-    careTeam: (e, _, ctx) => ctx.loaders.team.load(e.id),
-    escalations: async (e, { status }, ctx) => (await ctx.loaders.cases.load(e.id)).filter((c) => !status || c.status === status),
+    careTeam: (e) => db.prepare('SELECT t.* FROM episode_team et JOIN team t ON t.id = et.memberId WHERE et.episodeId = ?').all(e.id),
+    escalations: (e, { status }) => db.prepare('SELECT * FROM cases WHERE episodeId = ? ORDER BY openedAt DESC').all(e.id)
+      .map(toCase).filter((c) => !status || c.status === status),
     notes: (e) => db.prepare('SELECT * FROM notes WHERE episodeId = ? ORDER BY createdAt DESC').all(e.id),
     summary: (e) => db.prepare('SELECT * FROM summaries WHERE patientId = ?').get(e.patientId) || null,
   },
@@ -221,10 +209,9 @@ const resolvers = {
 const yoga = createYoga({
   schema: createSchema({ typeDefs: fs.readFileSync(SDL, 'utf8'), resolvers }),
   graphqlEndpoint: '/graphql',
-  context: () => ({ loaders: loaders() }),
   logging: 'warn',
 });
 http.createServer((req, res) => {
-  if (req.url !== '/health') log(`${req.method} ${req.url.split('?')[0]}`, { correlationId: req.headers['x-correlation-id'] || req.headers['x-request-id'] || '-' });
+  if (req.url !== '/health') log(`${req.method} ${req.url.split('?')[0]}`);
   return yoga(req, res);
 }).listen(PORT, () => log(`GraphQL on :${PORT}/graphql (GraphiQL in the browser)`));

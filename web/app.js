@@ -1,7 +1,4 @@
-// HomeWard single web client (CDC: one web client, consuming every service through the gateway).
-// No framework and no build step: plain fetch for REST/GraphQL/SOAP, gRPC-Web for the telemetry hub,
-// Server-Sent Events for the GraphQL subscription. Every call carries the Keycloak access token;
-// the role in the token decides the menus, and the gateway and services enforce it again.
+// Client web unique HomeWard : appels REST, GraphQL, SOAP et gRPC-Web via la passerelle, avec jeton Keycloak.
 import { init as initGrpc, call as grpc } from './grpc-web.js';
 import * as auth from './auth.js';
 
@@ -9,11 +6,11 @@ import * as auth from './auth.js';
 const bearer = () => ({ authorization: `Bearer ${auth.token()}` });
 async function send(url, opts, kind) {
   const r = await fetch(url, { ...opts, headers: { ...opts.headers, ...bearer() } });
-  if (r.status === 401) { auth.expired(); throw new Error('Session expired: please sign in again'); }
+  if (r.status === 401) { auth.expired(); throw new Error('Session expirée : reconnectez-vous'); }
   if (r.status === 204) return null;
   const text = await r.text();
   let d; try { d = JSON.parse(text); } catch { d = { message: text }; }
-  if (r.status === 403) throw new Error(`Access denied: ${d.message || 'your role does not allow this'}`);
+  if (r.status === 403) throw new Error(`Accès refusé : ${d.message || 'votre rôle ne le permet pas'}`);
   if (!r.ok) throw new Error(`${kind} ${r.status}: ${d.message}`);
   return d;
 }
@@ -44,8 +41,7 @@ function subscribe(query, onData) {
   }).catch((e) => e.name !== 'AbortError' && toast(`Subscription: ${e.message}`, true));
   return ac;
 }
-// SOAP by hand, so the envelope and the WS-Security header are visible (read-only desk account).
-// The gateway also requires the administrator's token: message-level and transport-level security together.
+// Appel SOAP pour la consultation couverture (compte guichet en lecture seule).
 const WSSE = 'http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd';
 const PWTEXT = 'http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordText';
 async function soap(operation, fields) {
@@ -62,7 +58,7 @@ async function soap(operation, fields) {
 </soapenv:Envelope>`;
   const r = await fetch('/soap/legacy', { method: 'POST', body: xml,
     headers: { 'content-type': 'text/xml; charset=utf-8', SOAPAction: `http://homeward.tn/legacy/v1/${operation}`, ...bearer() } });
-  if (r.status === 401) { auth.expired(); throw new Error('Session expired'); }
+  if (r.status === 401) { auth.expired(); throw new Error('Session expirée'); }
   const text = await r.text();
   const doc = new DOMParser().parseFromString(text, 'text/xml');
   const fault = doc.getElementsByTagNameNS('*', 'Fault')[0];
@@ -74,15 +70,28 @@ async function soap(operation, fields) {
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const qs = (o) => new URLSearchParams(Object.entries(o).filter(([, v]) => v !== undefined && v !== '')).toString();
-const fmt = (iso) => (iso ? new Date(iso).toLocaleString('en-GB', { dateStyle: 'short', timeStyle: 'short' }) : '');
-const hhmm = (iso) => new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
-const ACRONYMS = { COPD: 'COPD', SPO2: 'SpO₂' };
-const label = (s) => esc(ACRONYMS[s] || String(s || '').toLowerCase().replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase()));
+const fmt = (iso) => (iso ? new Date(iso).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : '');
+const hhmm = (iso) => new Date(iso).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+// French text for the values sent by the services
+const LABELS = {
+  HEART_FAILURE: 'Insuffisance cardiaque', COPD: 'BPCO', DIABETES: 'Diabète', SPO2: 'SpO₂',
+  NURSE_VISIT: 'Visite infirmier(ère)', PHYSICIAN_HOME_VISIT: 'Visite médecin', DEVICE_INSTALLATION: 'Installation du kit', TELECONSULTATION: 'Téléconsultation',
+  REQUESTED: 'Demandée', CONFIRMED: 'Confirmée', DONE: 'Effectuée', CANCELLED: 'Annulée', MISSED: 'Manquée',
+  ACTIVE: 'Actif', ESCALATED: 'En urgence', ADMITTING: 'En admission', CLOSED: 'Clôturé', OPEN: 'Ouvert', RESOLVED: 'Résolu',
+  LOW: 'Faible', MEDIUM: 'Moyen', HIGH: 'Élevé', WATCH: 'Surveillance', URGENT: 'Urgent', CRITICAL: 'Critique',
+  NEW: 'Nouvelle', ACKNOWLEDGED: 'Prise en charge', HANDLED: 'Traitée', FAILED: 'Échec', RUNNING: 'En cours',
+  COMPLETED: 'Terminé', COMPLETED_WITH_FLAGS: 'Terminé (à vérifier)', REJECTED: 'Refusé', PENDING_COVERAGE: 'Couverture en attente',
+  ADMISSION: 'Admission', ESCALATION: 'Escalade', APPROVED: 'Approuvée', DELIVERED: 'Livrée', FLAGGED: 'À vérifier',
+  PATIENT: 'Patient', CAREGIVER: 'Aidant', NURSE: 'Infirmier(ère)', COORDINATING_PHYSICIAN: 'Médecin coordinateur', TECHNICIAN: 'Technicien',
+  TEST_STRIPS: 'Bandelettes', DRESSINGS: 'Pansements', BATTERIES: 'Piles', OXYGEN_TUBING: 'Tubulure oxygène', OTHER: 'Autre',
+  REQUEST_CHECKIN: 'Bilan demandé', CHECK_COVERAGE: 'Couverture vérifiée', BOOK_URGENT_VISIT: 'Visite urgente', NOTIFY_CAREGIVER: 'Aidant prévenu',
+  REQUEST_READMISSION: 'Lit réservé', TELECONSULTATION_NOW: 'Téléconsultation',
+};
+const label = (s) => esc(LABELS[s] || String(s || '').toLowerCase().replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase()));
 const badge = (s) => `<span class="badge ${esc(s)}">${label(s)}</span>`;
-const P = (p) => `<span class="proto ${p}">${p}</span>`;
 const btn = (text, act, data = {}, cls = 'small') => `<button class="btn ${cls}" data-act="${act}" ${Object.entries(data)
   .map(([k, v]) => `data-${k}="${esc(v)}"`).join(' ')}>${text}</button>`;
-const opts = (values, selected, labels = {}) => values.map((v) => `<option value="${esc(v)}" ${v === selected ? 'selected' : ''}>${esc(labels[v] || v)}</option>`).join('');
+const opts = (values, selected, labels = {}) => values.map((v) => `<option value="${esc(v)}" ${v === selected ? 'selected' : ''}>${esc(labels[v] || LABELS[v] || v)}</option>`).join('');
 const today = () => new Date().toISOString().slice(0, 10);
 const ICONS = {
   home: 'M3 11l9-7 9 7M5 10v10h14V10', calendar: 'M4 6h16v14H4zM4 10h16M8 3v4M16 3v4', check: 'M9 4h6v3H9zM7 5H5v16h14V5h-2M9 14l2 2 4-4',
@@ -98,11 +107,11 @@ const icon = (n) => `<svg class="i" viewBox="0 0 24 24" fill="none" stroke="curr
 const head = (ic, title, ...end) => `<div class="panel-head"><span class="ico">${icon(ic)}</span><h2>${title}</h2><span class="end">${end.join('')}</span></div>`;
 const card = (ic, title, body, end = [], cls = '') => `<section class="panel ${cls}">${head(ic, title, ...end)}${body}</section>`;
 function table(rows, cols, actions, click) {
-  if (!rows.length) return '<p class="empty">Nothing to show yet.</p>';
+  if (!rows.length) return '<p class="empty">Aucun élément pour le moment.</p>';
   return `<table><tr>${cols.map(([h]) => `<th>${h}</th>`).join('')}${actions ? '<th></th>' : ''}</tr>${rows.map((r) => `<tr${click
     ? ` class="click" data-act="${click.act}" data-id="${esc(click.id(r))}"` : ''}>${cols.map(([, f]) => `<td>${f(r)}</td>`).join('')}${actions ? `<td>${actions(r)}</td>` : ''}</tr>`).join('')}</table>`;
 }
-const list = (rows, render) => (rows.length ? `<div class="list">${rows.map(render).join('')}</div>` : '<p class="empty">Nothing to show yet.</p>');
+const list = (rows, render) => (rows.length ? `<div class="list">${rows.map(render).join('')}</div>` : '<p class="empty">Aucun élément pour le moment.</p>');
 // Bar sparkline (the design's "mini bars"); light = for the navy card.
 function bars(vals, { w = 120, h = 34, light = false } = {}) {
   if (!vals.length) return '';
@@ -127,19 +136,20 @@ const patientName = (pid) => { const p = S.patients[pid]; return p ? esc(`${p.fi
 async function loadPatients() { (await rest('GET', '/patients')).forEach((p) => { S.patients[p.patientId] = p; }); }
 
 const TABS = {
-  patient: [['care', 'My care', 'home'], ['book', 'Book a visit', 'calendar'], ['checkin', 'Check-in', 'check'], ['supplies', 'Supplies', 'box'], ['readings', 'My readings', 'heart']],
-  nurse: [['tour', 'My tour', 'route'], ['board', 'Ward board', 'grid'], ['alerts', 'Live alerts', 'siren'], ['p360', 'Patient 360', 'user']],
-  physician: [['board', 'Ward board', 'grid'], ['escalations', 'Escalations', 'flag'], ['alerts', 'Live alerts', 'siren'], ['p360', 'Patient 360', 'user']],
-  admin: [['admit', 'Admission', 'plus'], ['workflows', 'Workflows', 'flow'], ['coverage', 'Coverage', 'shield'], ['capacity', 'Capacity', 'layers']],
+  patient: [['care', 'Mon suivi', 'home'], ['book', 'Prendre RDV', 'calendar'], ['checkin', 'Bilan du jour', 'check'], ['supplies', 'Matériel', 'box'], ['readings', 'Signes vitaux', 'heart']],
+  nurse: [['tour', 'Tournée', 'route'], ['board', 'Unité virtuelle', 'grid'], ['alerts', 'Alertes', 'siren'], ['p360', 'Dossier patient', 'user']],
+  physician: [['board', 'Unité virtuelle', 'grid'], ['escalations', 'Urgences', 'flag'], ['alerts', 'Alertes', 'siren'], ['p360', 'Dossier patient', 'user']],
+  admin: [['admit', 'Admission', 'plus'], ['workflows', 'Suivi processus', 'flow'], ['coverage', 'Couverture CNAM', 'shield'], ['capacity', 'Planning', 'layers']],
 };
-const ROLE_LABEL = { patient: 'Patient', nurse: 'Home care nurse', physician: 'Ward physician', admin: 'Ward administrator' };
-const SUBTITLE = { patient: 'Your care at home: visits, check-ins and your live readings.', nurse: 'Your tour, your patients and the alerts that need you.',
-  physician: 'Your virtual ward at a glance, updated live.', admin: 'Admissions, workflows, coverage and capacity.' };
+const ROLE_LABEL = { patient: 'Patient', nurse: 'Infirmier(ère) à domicile', physician: 'Médecin', admin: 'Administrateur' };
+const SUBTITLE = { patient: 'Vos visites, messages et signes vitaux depuis votre domicile.',
+  nurse: 'Votre tournée et les patients qui ont besoin de vous.', physician: 'Vue consolidée des patients suivis à domicile.',
+  admin: 'Admissions, couverture assurance et organisation des visites.' };
 const INSURED = [ // synthetic people known to the legacy system (S1)
-  ['1000000001', 'HIS-2026-000101', 'HEART_FAILURE', 'Mohamed Ben Salah: heart failure, APCI recognized'],
-  ['1000000002', 'HIS-2026-000102', 'DIABETES', 'Amira Trabelsi: diabetes, APCI recognized'],
-  ['1000000003', 'HIS-2026-000103', 'COPD', 'Hedi Gharbi: COPD, APCI under review'],
-  ['1000000004', 'HIS-2026-000104', 'HEART_FAILURE', 'Sana Mejri: rights closed (refusal)'],
+  ['1000000001', 'HIS-2026-000101', 'HEART_FAILURE', 'Mohamed Ben Salah · N° 1000000001 · Insuffisance cardiaque'],
+  ['1000000002', 'HIS-2026-000102', 'DIABETES', 'Amira Trabelsi · N° 1000000002 · Diabète'],
+  ['1000000003', 'HIS-2026-000103', 'COPD', 'Hedi Gharbi · N° 1000000003 · BPCO'],
+  ['1000000004', 'HIS-2026-000104', 'HEART_FAILURE', 'Sana Mejri · N° 1000000004 · Insuffisance cardiaque'],
 ];
 const ZONES = ['TUNIS-NORD', 'TUNIS-SUD', 'ARIANA'];
 const METRICS = { HEART_RATE: ['Heart rate', 'bpm'], SPO2: ['SpO₂', '%'], SYSTOLIC_BP: ['Systolic BP', 'mmHg'], DIASTOLIC_BP: ['Diastolic BP', 'mmHg'],
@@ -155,14 +165,14 @@ function liveVitals(containerId, patientId, mode = 'cards') {
   const draw = () => {
     const el = $(containerId); if (!el) return;
     const ms = Object.keys(series);
-    if (!ms.length) { el.innerHTML = `<p class="empty">Waiting for readings from the home kit. Start the device simulator for this patient (the command is shown after admission).</p>`; return; }
+    if (!ms.length) { el.innerHTML = `<p class="empty">En attente des mesures du kit à domicile.</p>`; return; }
     if (mode === 'hero') { el.innerHTML = hero(series); return; }
     el.innerHTML = `<div class="grid3">${ms.map((m) => {
       const pts = series[m]; const vals = pts.map((p) => p.v); const [name, unit] = METRICS[m] || [label(m), pts.at(-1).u];
       return `<div class="metric"><div class="metric-head">${name}<span class="badge">${esc(unit)}</span></div><div class="metric-box">
         <div class="metric-sub"><span>Last ${vals.length} readings</span><b>${num(Math.min(...vals), m)}–${num(Math.max(...vals), m)}</b></div>
         <div class="metric-row"><span class="v">${num(vals.at(-1), m)}<small>${esc(unit)}</small></span>${bars(vals.slice(-24))}</div></div>
-        <div class="metric-time">measured ${fmt(new Date(pts.at(-1).t).toISOString())} (simulated time)</div></div>`;
+        <div class="metric-time">Dernière mesure : ${fmt(new Date(pts.at(-1).t).toISOString())}</div></div>`;
     }).join('')}</div>`;
   };
   const ac = new AbortController(); live.push(ac);
@@ -179,11 +189,11 @@ function hero(series) {
   const m = ms.includes(S.metric) ? S.metric : MAIN_METRIC.find((x) => ms.includes(x)) || ms[0];
   const pts = series[m]; const vals = pts.map((p) => p.v); const [name, unit] = METRICS[m] || [label(m), ''];
   const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
-  return `<div class="vital"><div class="vital-head"><div><h2>${name}</h2><p>Live from your home kit, streamed over gRPC-Web</p></div>
+  return `<div class="vital"><div class="vital-head"><div><h2>${name}</h2><p>Mesures en direct depuis votre kit médical</p></div>
       <div class="vital-tabs">${ms.map((x) => `<button class="${x === m ? 'on' : ''}" data-act="pick-metric" data-m="${x}">${(METRICS[x] || [x])[0]}</button>`).join('')}</div></div>
     <div class="vital-main"><div><div class="vital-value">${num(vals.at(-1), m)}<small>${esc(unit)}</small></div><div style="margin-top:14px">${bars(vals.slice(-30), { w: 260, h: 44, light: true })}</div></div>
       <svg class="vital-heart" viewBox="0 0 24 24" aria-hidden="true"><defs><radialGradient id="hg" cx="40%" cy="35%" r="70%"><stop offset="0" stop-color="#ffd1c4"/><stop offset=".45" stop-color="#ff7a6b"/><stop offset="1" stop-color="#c8283a"/></radialGradient></defs><path d="${ICONS.heart}" fill="url(#hg)"/></svg></div>
-    <div class="vital-status"><i>✓</i>Your care team receives these readings and is alerted automatically if they cross your plan's limits.</div>
+    <div class="vital-status"><i>✓</i>Votre équipe soignante reçoit ces mesures et est alertée si une valeur dépasse les seuils de votre plan de soins.</div>
     <div class="vital-tiles"><div class="vital-tile"><span>Latest</span><b>${num(vals.at(-1), m)}<small>${esc(unit)}</small></b></div>
       <div class="vital-tile"><span>Highest</span><b>${num(Math.max(...vals), m)}<small>${esc(unit)}</small></b></div>
       <div class="vital-tile"><span>Average</span><b>${num(avg, m)}<small>${esc(unit)}</small></b></div>
@@ -200,68 +210,66 @@ const V = {
   async care(show) {
     const [visits, inbox] = await Promise.all([rest('GET', `/visits?${qs({ patientId: S.who })}`), rest('GET', `/patients/${S.who}/notifications`)]);
     const open = visits.filter((v) => ['REQUESTED', 'CONFIRMED'].includes(v.status));
-    show(`<div class="grid2">${card('calendar', 'Upcoming home visits', list(open, (v) => visitRow(v,
-      (v.slotId ? btn('Move', 'visit-move', { id: v.visitId, type: v.type }, 'small ghost') : '') + btn('Cancel', 'visit-cancel', { id: v.visitId }, 'small ghost'))), [P('REST')])}
-      ${card('bell', 'Inbox', list(inbox, (n) => `<div class="row"><span class="dot">${icon(n.kind === 'ALERT' ? 'siren' : 'bell')}</span><span class="grow"><b>${n.read ? '' : '• '}${esc(n.text)}</b>
-        <small>${fmt(n.createdAt)} · for ${label(n.audience)}</small></span><span class="acts">${n.read ? '' : btn('Mark read', 'notif-read', { id: n.notificationId }, 'small ghost')}</span></div>`), [P('REST')])}</div>`);
+    show(`<div class="grid2">${card('calendar', 'Prochaines visites', list(open, (v) => visitRow(v,
+      (v.slotId ? btn('Déplacer', 'visit-move', { id: v.visitId, type: v.type }, 'small ghost') : '') + btn('Annuler', 'visit-cancel', { id: v.visitId }, 'small ghost'))))}
+      ${card('bell', 'Messages', list(inbox, (n) => `<div class="row"><span class="dot">${icon(n.kind === 'ALERT' ? 'siren' : 'bell')}</span><span class="grow"><b>${n.read ? '' : '• '}${esc(n.text)}</b>
+        <small>${fmt(n.createdAt)} · ${label(n.audience)}</small></span><span class="acts">${n.read ? '' : btn('Lu', 'notif-read', { id: n.notificationId }, 'small ghost')}</span></div>`))}</div>`);
   },
   async book(show) {
     const p = S.patients[S.who];
     const slots = await rest('GET', `/visit-slots?${qs({ zone: p.zone, type: S.bookType })}`);
-    const byDay = slots.slice(0, 60).reduce((m, s) => { const d = new Date(s.startAt).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' }); (m[d] ||= []).push(s); return m; }, {});
-    show(card('calendar', S.moving ? 'Move a visit' : 'Book a home visit', `<form data-form="book-type"><label>Visit type<select name="type" onchange="this.form.requestSubmit()">${opts(['NURSE_VISIT', 'PHYSICIAN_HOME_VISIT', 'DEVICE_INSTALLATION'], S.bookType,
-      { NURSE_VISIT: 'Nurse visit', PHYSICIAN_HOME_VISIT: 'Physician home visit', DEVICE_INSTALLATION: 'Device installation' })}</select></label>
-      ${S.moving ? btn('Stop moving', 'move-cancel', {}, 'small ghost') : ''}</form><p class="muted">Free slots in your zone (${esc(p.zone)}). Urgent visits are booked by your care team.</p>
-      <div class="slots">${Object.entries(byDay).map(([d, ss]) => `<div><h3>${esc(d)}</h3><div class="slot-chips">${ss.map((s) => `<button data-act="slot-book" data-id="${esc(s.slotId)}">${hhmm(s.startAt)}<small>${esc(s.staffId)}</small></button>`).join('')}</div></div>`).join('') || '<p class="empty">No free slot.</p>'}</div>`, [P('REST')]));
+    const byDay = slots.slice(0, 60).reduce((m, s) => { const d = new Date(s.startAt).toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' }); (m[d] ||= []).push(s); return m; }, {});
+    show(card('calendar', S.moving ? 'Reporter un rendez-vous' : 'Prendre un rendez-vous', `<form data-form="book-type"><label>Type de visite<select name="type" onchange="this.form.requestSubmit()">${opts(['NURSE_VISIT', 'PHYSICIAN_HOME_VISIT', 'DEVICE_INSTALLATION'], S.bookType,
+      { NURSE_VISIT: 'Visite infirmier(ère)', PHYSICIAN_HOME_VISIT: 'Visite médecin', DEVICE_INSTALLATION: 'Installation kit' })}</select></label>
+      ${S.moving ? btn('Annuler', 'move-cancel', {}, 'small ghost') : ''}</form><p class="muted">Créneaux disponibles dans votre zone (${esc(p.zone)}). Les urgences sont réservées par l'équipe soignante.</p>
+      <div class="slots">${Object.entries(byDay).map(([d, ss]) => `<div><h3>${esc(d)}</h3><div class="slot-chips">${ss.map((s) => `<button data-act="slot-book" data-id="${esc(s.slotId)}">${hhmm(s.startAt)}<small>${esc(s.staffId)}</small></button>`).join('')}</div></div>`).join('') || '<p class="empty">Aucun créneau libre.</p>'}</div>`));
   },
   async checkin(show) {
     const reps = await rest('GET', `/patients/${S.who}/symptom-reports`);
     const slider = (k, t) => `<label>${t} <output>3</output><input type="range" name="${k}" min="0" max="10" value="3" oninput="this.previousElementSibling.value=this.value"></label>`;
-    show(`<div class="grid2">${card('check', 'How do you feel today?', `<form data-form="checkin">${slider('breathlessness', 'Breathlessness')}${slider('swelling', 'Swelling')}${slider('fatigue', 'Fatigue')}
-      <label style="flex:1 1 100%">Comment<input name="comment" maxlength="500" placeholder="Anything your nurse should know"></label><button class="btn">Send check-in</button></form>`, [P('REST')])}
-      ${card('doc', 'History', table(reps, [['Date', (r) => r.date], ['Breath', (r) => r.breathlessness], ['Swelling', (r) => r.swelling], ['Fatigue', (r) => r.fatigue], ['Comment', (r) => esc(r.comment)]],
-    (r) => btn('Delete', 'report-del', { id: r.reportId }, 'small ghost')))}</div>`);
+    show(`<div class="grid2">${card('check', 'Comment vous sentez-vous ?', `<form data-form="checkin">${slider('breathlessness', 'Essoufflement')}${slider('swelling', 'Gonflement')}${slider('fatigue', 'Fatigue')}
+      <label style="flex:1 1 100%">Commentaire<input name="comment" maxlength="500" placeholder="Message pour votre infirmier(ère)"></label><button class="btn">Envoyer</button></form>`)}
+      ${card('doc', 'Historique', table(reps, [['Date', (r) => r.date], ['Essouffl.', (r) => r.breathlessness], ['Gonflem.', (r) => r.swelling], ['Fatigue', (r) => r.fatigue], ['Commentaire', (r) => esc(r.comment)]],
+    (r) => btn('Supprimer', 'report-del', { id: r.reportId }, 'small ghost')))}</div>`);
   },
   async supplies(show) {
     const reqs = await rest('GET', `/patients/${S.who}/supply-requests`);
-    show(`<div class="grid2">${card('box', 'Request supplies', `<form data-form="supply"><label>Item<select name="item">${opts(['TEST_STRIPS', 'DRESSINGS', 'BATTERIES', 'OXYGEN_TUBING', 'OTHER'])}</select></label>
-      <label>Quantity<input type="number" name="quantity" min="1" max="50" value="1" style="width:90px"></label><label style="flex:1">Note<input name="note" maxlength="300"></label><button class="btn">Request</button></form>`, [P('REST')])}
-      ${card('doc', 'My requests', list(reqs, (r) => `<div class="row"><span class="dot">${r.quantity}</span><span class="grow"><b>${label(r.item)}</b><small>${fmt(r.createdAt)}${r.note ? ` · ${esc(r.note)}` : ''}</small></span>
-        ${badge(r.status)}<span class="acts">${r.status === 'REQUESTED' ? btn('Withdraw', 'supply-del', { id: r.requestId }, 'small ghost') : ''}</span></div>`))}</div>`);
+    show(`<div class="grid2">${card('box', 'Demander du matériel', `<form data-form="supply"><label>Article<select name="item">${opts(['TEST_STRIPS', 'DRESSINGS', 'BATTERIES', 'OXYGEN_TUBING', 'OTHER'], '', LABELS)}</select></label>
+      <label>Quantité<input type="number" name="quantity" min="1" max="50" value="1" style="width:90px"></label><label style="flex:1">Note<input name="note" maxlength="300"></label><button class="btn">Demander</button></form>`)}
+      ${card('doc', 'Mes demandes', list(reqs, (r) => `<div class="row"><span class="dot">${r.quantity}</span><span class="grow"><b>${label(r.item)}</b><small>${fmt(r.createdAt)}${r.note ? ` · ${esc(r.note)}` : ''}</small></span>
+        ${badge(r.status)}<span class="acts">${r.status === 'REQUESTED' ? btn('Retirer', 'supply-del', { id: r.requestId }, 'small ghost') : ''}</span></div>`))}</div>`);
   },
   async readings(show) {
-    show(`<div class="grid2"><div id="vitals"></div>${card('pulse', 'How this works', `<p>Your home kit sends each measurement to the telemetry hub over <b>gRPC</b> (bidirectional stream).
-      This page subscribes with <b>gRPC-Web</b> (server streaming <span class="mono">WatchVitals</span>) through the gateway, which checks that these vitals are yours.</p>
-      <p class="muted">If a reading crosses your plan's limits, an alert starts the escalation workflow: your nurse may call you, book an urgent visit, or start a teleconsultation.</p>`, [P('gRPC-Web')])}</div>`);
+    show('<div class="readings-wrap"><div id="vitals"></div></div>');
     liveVitals('vitals', S.who, 'hero');
   },
   // ----- nurse -----
   async tour(show) {
     const visits = await rest('GET', `/visits?${qs({ staffId: S.who, date: S.tourDate })}`);
     const days = [...Array(7)].map((_, k) => { const d = new Date(); d.setDate(d.getDate() + k - 1); return d.toISOString().slice(0, 10); });
-    show(card('route', `Tour of ${esc(S.user.name)} (${esc(S.who)})`, `<div class="days">${days.map((d) => `<button class="${d === S.tourDate ? 'on' : ''}" data-act="tour-day" data-d="${d}">
-      <span>${new Date(d).toLocaleDateString('en-GB', { weekday: 'short' })}</span><b>${new Date(d).getDate()}</b></button>`).join('')}</div>
+    show(card('route', `Tournée — ${esc(S.user.name)}`, `<div class="days">${days.map((d) => `<button class="${d === S.tourDate ? 'on' : ''}" data-act="tour-day" data-d="${d}">
+      <span>${new Date(d).toLocaleDateString('fr-FR', { weekday: 'short' })}</span><b>${new Date(d).getDate()}</b></button>`).join('')}</div>
       ${list(visits, (v) => `<div class="row ${v.priority === 'URGENT' ? 'sev-URGENT' : ''}"><span class="dot">${hhmm(v.scheduledAt)}</span><span class="grow"><b>${patientName(v.patientId)}</b>
         <small>${label(v.type)}${v.notes ? ` · ${esc(v.notes)}` : ''}</small></span>${v.priority === 'URGENT' ? badge('URGENT') : ''} ${badge(v.status)}<span class="acts">${v.status === 'REQUESTED'
-        ? btn('Confirm', 'visit-set', { id: v.visitId, s: 'CONFIRMED' }) : v.status === 'CONFIRMED' ? btn('Done', 'visit-set', { id: v.visitId, s: 'DONE' }) + btn('Missed', 'visit-set', { id: v.visitId, s: 'MISSED' }, 'small ghost') : ''}</span></div>`)}`, [P('REST')]));
+        ? btn('Confirmer', 'visit-set', { id: v.visitId, s: 'CONFIRMED' }) : v.status === 'CONFIRMED' ? btn('Effectuée', 'visit-set', { id: v.visitId, s: 'DONE' }) + btn('Manquée', 'visit-set', { id: v.visitId, s: 'MISSED' }, 'small ghost') : ''}</span></div>`)}`));
   },
   // ----- clinicians -----
   async board(show) {
     const f = S.boardFilter;
-    show(card('grid', 'Virtual ward', `<form data-form="board-filter"><label>Status<select name="status">${opts(['OPEN_EPISODES', 'ADMITTING', 'CLOSED', 'CANCELLED'], f.status, { OPEN_EPISODES: 'Active + escalated' })}</select></label>
-      <label>Condition<select name="condition"><option value="">All</option>${opts(['HEART_FAILURE', 'COPD', 'DIABETES'], f.condition)}</select></label>
-      <label>Risk<select name="riskLevel"><option value="">All</option>${opts(['HIGH', 'MEDIUM', 'LOW'], f.riskLevel)}</select></label>
-      <label>Zone<select name="zone"><option value="">All</option>${opts(ZONES, f.zone)}</select></label>
-      ${S.role === 'nurse' ? `<label>Mine only<select name="mine">${opts(['no', 'yes'], f.mine || 'no')}</select></label>` : ''}<button class="btn">Apply</button></form>
-      <div id="board-body" style="margin-top:14px"></div>`, [P('GraphQL'), '<span class="chip soft">live: subscription over SSE</span>']));
+    show(card('grid', 'Unité de soins à domicile', `<form data-form="board-filter"><label>Statut<select name="status">${opts(['OPEN_EPISODES', 'ADMITTING', 'CLOSED', 'CANCELLED'], f.status, { OPEN_EPISODES: 'Actifs et urgences' })}</select></label>
+      <label>Pathologie<select name="condition"><option value="">Toutes</option>${opts(['HEART_FAILURE', 'COPD', 'DIABETES'], f.condition)}</select></label>
+      <label>Risque<select name="riskLevel"><option value="">Tous</option>${opts(['HIGH', 'MEDIUM', 'LOW'], f.riskLevel)}</select></label>
+      <label>Zone<select name="zone"><option value="">Toutes</option>${opts(ZONES, f.zone)}</select></label>
+      ${S.role === 'nurse' ? `<label>Mes patients<select name="mine">${opts(['no', 'yes'], f.mine || 'no', { no: 'Non', yes: 'Oui' })}</select></label>` : ''}<button class="btn">Filtrer</button></form>
+      <div id="board-body" style="margin-top:14px"></div>`));
     const sub = 'subscription { escalationOpened { id severity message patientId } }';
-    live.push(subscribe(sub, (d) => { const c = d.data.escalationOpened; toast(`New ${c.severity} case: ${c.message}`); loadBoard(); }));
+    live.push(subscribe(sub, (d) => { const c = d.data.escalationOpened; toast(`Nouveau cas ${label(c.severity)} : ${c.message}`); loadBoard(); }));
     await loadBoard();
   },
   async p360(show) {
     const items = (await gql('{ episodes(first: 100, filter: { status: [ACTIVE, ESCALATED, CLOSED] }) { items { id status condition summary { displayName } } } }')).episodes.items;
     if (!S.episodeId && items.length) S.episodeId = items[0].id;
-    if (!S.episodeId) return show(card('user', 'Patient 360', '<p class="empty">No episode yet. The ward administrator admits patients.</p>'));
+    if (!S.episodeId) return show(card('user', 'Dossier patient', '<p class="empty">Aucun patient admis pour le moment.</p>'));
     const picker = `<form data-form="pick-episode"><label>Patient<select name="id" onchange="this.form.requestSubmit()">${items.map((e) => `<option value="${e.id}" ${e.id === S.episodeId ? 'selected' : ''}>${esc(e.summary && e.summary.displayName || e.id.slice(0, 8))} · ${label(e.condition)} · ${label(e.status)}</option>`).join('')}</select></label></form>`;
     const { episode: e } = await gql(`query($id: ID!) { episode(id: $id) { id patientId condition status riskLevel zone authorizationNumber coverageRate admittedAt
       dischargeDiagnoses { code label } summary { displayName age coverageStatus nextVisitAt }
@@ -271,67 +279,67 @@ const V = {
       escalations { id severity ruleId message status openedAt responseSeconds flags actions { type status reference } } } }`, { id: S.episodeId });
     const s = e.summary || {};
     show(`<section class="panel">${picker}</section>
-      <div class="grid2"><section class="panel">${head('user', `${esc(s.displayName)}`, badge(e.status), badge(e.riskLevel), P('GraphQL'))}
-        <div class="kpis"><div class="kpi"><span>Condition</span><b style="font-size:18px">${label(e.condition)}</b></div><div class="kpi"><span>Age</span><b>${s.age ?? '–'}</b></div>
-          <div class="kpi"><span>Coverage</span><b style="font-size:15px">${esc(s.coverageStatus || '–')}</b></div><div class="kpi"><span>Next visit</span><b style="font-size:16px">${fmt(s.nextVisitAt) || '–'}</b></div></div>
-        <p class="muted">Zone ${esc(e.zone)} · admitted ${fmt(e.admittedAt)} · authorization <span class="mono">${esc(e.authorizationNumber)}</span><br>
-        Diagnoses: ${e.dischargeDiagnoses.map((d) => `<span class="mono">${esc(d.code)}</span> ${esc(d.label)}`).join('; ')}<br>Team: ${e.careTeam.map((m) => `${esc(m.name)} (${label(m.role)})`).join(', ')}</p></section>
-        ${card('pulse', 'Live vitals', '<div id="vitals"></div>', [P('gRPC-Web')])}</div>
-      <div class="grid2">${card('doc', 'Care plan: monitoring rules', `${table(e.carePlan.monitoringRules, [['Rule', (r) => `<span class="mono">${esc(r.ruleId)}</span>`], ['Meaning', (r) => esc(r.description)], ['Severity', (r) => badge(r.severity)]])}
-        <p class="muted">Escalation protocol: ${e.carePlan.escalationProtocol.map((x) => `${label(x.severity)} → ${x.actions.map(label).join(', ')} (≤ ${x.maxResponseMinutes} min)`).join(' · ')}</p>`, [P('GraphQL')])}
-      ${card('flag', 'Escalation cases', list(e.escalations, (c) => caseRow(c)))}</div>
-      ${card('note', 'Clinical notes', `<form data-form="note"><label style="flex:1">Note<input name="text" required placeholder="Write a note for the team"></label><button class="btn">Add note</button></form>
-        ${list(e.notes, (n) => `<div class="row"><span class="dot">${esc((n.author || '?').slice(0, 2).toUpperCase())}</span><span class="grow"><b>${esc(n.text)}</b><small>${esc(n.author)} · ${fmt(n.createdAt)}</small></span></div>`)}`, [P('GraphQL')])}`);
+      <div class="grid2"><section class="panel">${head('user', `${esc(s.displayName)}`, badge(e.status), badge(e.riskLevel))}
+        <div class="kpis"><div class="kpi"><span>Pathologie</span><b style="font-size:18px">${label(e.condition)}</b></div><div class="kpi"><span>Âge</span><b>${s.age ?? '–'}</b></div>
+          <div class="kpi"><span>Couverture</span><b style="font-size:15px">${esc(s.coverageStatus || '–')}</b></div><div class="kpi"><span>Prochaine visite</span><b style="font-size:16px">${fmt(s.nextVisitAt) || '–'}</b></div></div>
+        <p class="muted">N° dossier <span class="mono">${esc(e.patientId)}</span><br>Zone ${esc(e.zone)} · admis le ${fmt(e.admittedAt)} · accord CNAM <span class="mono">${esc(e.authorizationNumber)}</span><br>
+        Diagnostics : ${e.dischargeDiagnoses.map((d) => `<span class="mono">${esc(d.code)}</span> ${esc(d.label)}`).join('; ')}<br>Équipe : ${e.careTeam.map((m) => `${esc(m.name)} (${label(m.role)})`).join(', ')}</p></section>
+        ${card('pulse', 'Signes vitaux', '<div id="vitals"></div>')}</div>
+      <div class="grid2">${card('doc', 'Plan de surveillance', `${table(e.carePlan.monitoringRules, [['Règle', (r) => esc(r.description)], ['Gravité', (r) => badge(r.severity)]])}
+        <p class="muted">En cas d'alerte : ${e.carePlan.escalationProtocol.map((x) => `${label(x.severity)} → ${x.actions.map(label).join(', ')}`).join(' · ')}</p>`)}
+      ${card('flag', 'Cas en cours', list(e.escalations, (c) => caseRow(c)))}</div>
+      ${card('note', 'Notes cliniques', `<form data-form="note"><label style="flex:1">Note<input name="text" required placeholder="Note pour l'équipe"></label><button class="btn">Ajouter</button></form>
+        ${list(e.notes, (n) => `<div class="row"><span class="dot">${esc((n.author || '?').slice(0, 2).toUpperCase())}</span><span class="grow"><b>${esc(n.text)}</b><small>${esc(n.author)} · ${fmt(n.createdAt)}</small></span></div>`)}`)}`);
     liveVitals('vitals', e.patientId);
   },
   async alerts(show) {
-    show(card('siren', 'Live alert feed', '<div id="alert-list"><p class="empty">Listening…</p></div>', [P('gRPC-Web'), '<span class="chip soft">server streaming; unacknowledged alerts replayed first</span>']));
+    show(card('siren', 'Alertes en temps réel', '<div id="alert-list"><p class="empty">En écoute…</p></div>'));
     const items = []; S.alertItems = items;
     S.alertDraw = () => { const el = $('alert-list'); if (el) el.innerHTML = list(items, (a) => `<div class="row sev-${a.severity}"><span class="dot">${num(a.observedValue)}</span>
       <span class="grow"><b>${esc(a.message)}</b><small>${patientName(a.patientId)} · <span class="mono">${esc(a.ruleId)}</span> · ${fmt(new Date(a.raisedAtMs).toISOString())}${a.caseId ? ` · case <span class="mono">${esc(a.caseId)}</span>` : ''}</small></span>
-      ${badge(a.severity)} ${a.status !== 'NEW' ? badge(a.status) : ''}<span class="acts">${a.status !== 'HANDLED' ? btn('Mark handled', 'alert-handled', { id: a.alertId }) : ''}</span></div>`); };
+      ${badge(a.severity)} ${a.status !== 'NEW' ? badge(a.status) : ''}<span class="acts">${a.status !== 'HANDLED' ? btn('Traiter', 'alert-handled', { id: a.alertId }) : ''}</span></div>`); };
     const ac = new AbortController(); live.push(ac);
     grpc('SubscribeAlerts', 'AlertSubscription', 'Alert', { includeUnacknowledged: true }, { signal: ac.signal, onMessage: (a) => { items.unshift(a); S.alertDraw(); } })
       .catch((e) => e.name !== 'AbortError' && toast(`gRPC-Web: ${e.message}`, true));
   },
   async escalations(show) {
     const { escalations } = await gql('{ escalations(filter: { status: OPEN }) { id episodeId patientId severity ruleId message status openedAt responseSeconds flags actions { type status reference } } }');
-    show(card('flag', 'Open escalation cases', list(escalations, (c) => caseRow(c, btn('Open patient', 'open-episode', { id: c.episodeId }, 'small ghost') + btn('Resolve', 'case-resolve', { id: c.id }))), [P('GraphQL')]));
+    show(card('flag', 'Urgences à traiter', list(escalations, (c) => caseRow(c, btn('Voir dossier', 'open-episode', { id: c.episodeId }, 'small ghost') + btn('Clôturer', 'case-resolve', { id: c.id })))));
   },
   // ----- administrator -----
   async admit(show) {
-    show(`<div class="grid2">${card('plus', 'Admit a discharged patient (WF-1)', `<form data-form="admit"><label style="flex:1 1 100%">Insured person (legacy system)<select name="who">${INSURED.map((x, k) => `<option value="${k}">${esc(x[3])}</option>`).join('')}</select></label>
-      <label>Zone<select name="zone">${opts(ZONES)}</select></label><label>Phone<input name="phone" value="+216 98 000 000"></label>
-      <label>Caregiver name<input name="cgName" value="Family member"></label><label>Relation<input name="cgRelation" value="daughter"></label>
-      <label>Caregiver phone<input name="cgPhone" value="+216 20 000 000"></label><button class="btn">Start admission <span class="arrow">→</span></button></form>
-      <p class="muted">The orchestrator then calls SOAP (coverage), REST (profile, visits), GraphQL (episode) and gRPC (monitoring), and undoes its steps if one fails.</p>`, [P('Orchestrator')])}
-      <section class="panel" id="wf-panel">${head('flow', 'Step log')}<p class="empty">The saga's steps appear here, one line per service call.</p></section></div>`);
+    show(`<div class="grid2">${card('plus', 'Admission après sortie d\'hôpital', `<form data-form="admit"><label style="flex:1 1 100%">Assuré (système hospitalier)<select name="who">${INSURED.map((x, k) => `<option value="${k}">${esc(x[3])}</option>`).join('')}</select></label>
+      <label>Zone<select name="zone">${opts(ZONES)}</select></label><label>Téléphone<input name="phone" value="+216 98 000 000"></label>
+      <label>Aidant<input name="cgName" value="Membre de la famille"></label><label>Lien<input name="cgRelation" value="fille"></label>
+      <label>Tél. aidant<input name="cgPhone" value="+216 20 000 000"></label><button class="btn">Lancer l'admission <span class="arrow">→</span></button></form>
+      <p class="muted">Le processus vérifie la couverture CNAM, crée le dossier, planifie les visites et active le suivi à domicile.</p>`)}
+      <section class="panel" id="wf-panel">${head('flow', 'Déroulement')}<p class="empty">Les étapes du processus s'affichent ici.</p></section></div>`);
   },
   async workflows(show) {
     const rows = await orch('GET', '/workflows?limit=60');
-    show(`<div class="grid2">${card('flow', 'Workflow monitor', table(rows, [['Started', (w) => fmt(w.createdAt)], ['Type', (w) => label(w.type)], ['Status', (w) => badge(w.status)],
-      ['Subject', (w) => esc(w.type === 'ADMISSION' ? `${w.input.identifiantUnique} ${w.input.condition}` : `${w.input.severity} ${w.input.ruleId}`)]], null, { act: 'open-workflow', id: (w) => w.workflowId }), [P('Orchestrator')])}
-      <section class="panel" id="wf-panel">${head('flow', 'Step log')}<p class="empty">Click a workflow to see its steps.</p></section></div>`);
+    show(`<div class="grid2">${card('flow', 'Historique des processus', table(rows, [['Début', (w) => fmt(w.createdAt)], ['Type', (w) => label(w.type)], ['Statut', (w) => badge(w.status)],
+      ['Sujet', (w) => esc(w.type === 'ADMISSION' ? `${w.input.identifiantUnique} ${w.input.condition}` : `${w.input.severity} ${w.input.ruleId}`)]], null, { act: 'open-workflow', id: (w) => w.workflowId }))}
+      <section class="panel" id="wf-panel">${head('flow', 'Détail')}<p class="empty">Cliquez sur une ligne pour voir les étapes.</p></section></div>`);
   },
   async coverage(show) {
-    show(`<div class="grid2">${card('shield', 'APCI status', `<form data-form="apci"><label>Insured ID<input name="id" value="1000000001"></label><label>Condition<select name="code">${opts(['APCI-CARDIOPATHIE', 'APCI-DIABETE', 'APCI-INSUF-RESP'])}</select></label><button class="btn">Ask CNAM</button></form><div id="apci-out"></div>`, [P('SOAP'), '<span class="mono">consulterStatutAPCI</span>'])}
-      ${card('doc', 'Prior authorization', `<form data-form="accord"><label>Authorization number<input name="num" value="AP1-${new Date().getFullYear()}-000001"></label><button class="btn">Look up</button></form><div id="accord-out"></div>`, [P('SOAP'), '<span class="mono">consulterAccordPrealable</span>'])}</div>
-      <p class="muted">The desk signs SOAP messages with the read-only WS-Security account <span class="mono">guichet</span> (write operations are refused with a typed SOAP fault), and the gateway also requires your administrator token.</p>`);
+    show(`<div class="grid2">${card('shield', 'Droits APCI (CNAM)', `<form data-form="apci"><label>N° assuré<input name="id" value="1000000001"></label><label>Affection<select name="code">${opts(['APCI-CARDIOPATHIE', 'APCI-DIABETE', 'APCI-INSUF-RESP'])}</select></label><button class="btn">Vérifier</button></form><div id="apci-out"></div>`)}
+      ${card('doc', 'Accord préalable', `<form data-form="accord"><label>N° accord<input name="num" value="AP1-${new Date().getFullYear()}-000001"></label><button class="btn">Consulter</button></form><div id="accord-out"></div>`)}</div>
+      <p class="muted">Résultat lisible pour le guichet. Pour voir les messages SOAP bruts, utilisez SoapUI (voir README).</p>`);
   },
   async capacity(show) {
     const [slots, data] = await Promise.all([rest('GET', '/visit-slots'), gql('{ careTeam { id name role zone } episodes(first: 100, filter: { status: [ACTIVE, ESCALATED] }) { items { id summary { displayName } } } }')]);
-    show(`<div class="grid2">${card('calendar', 'Publish a slot', `<form data-form="slot"><label>Staff<select name="staffId">${opts(data.careTeam.map((m) => m.id))}</select></label>
+    show(`<div class="grid2">${card('calendar', 'Publier un créneau', `<form data-form="slot"><label>Personnel<select name="staffId">${opts(data.careTeam.map((m) => m.id))}</select></label>
       <label>Zone<select name="zone">${opts(ZONES)}</select></label><label>Type<select name="type">${opts(['NURSE_VISIT', 'PHYSICIAN_HOME_VISIT', 'DEVICE_INSTALLATION'])}</select></label>
-      <label>Start<input type="datetime-local" name="start" required></label><label>Minutes<input type="number" name="minutes" value="45" min="15" max="240" style="width:90px"></label><button class="btn">Publish</button></form>`, [P('REST')])}
-      ${card('user', 'Care team', `<form data-form="assign"><label>Episode<select name="episodeId">${data.episodes.items.map((e) => `<option value="${e.id}">${esc(e.summary && e.summary.displayName || e.id)}</option>`).join('')}</select></label>
-      <label>Member<select name="memberId">${opts(data.careTeam.map((m) => m.id), '', Object.fromEntries(data.careTeam.map((m) => [m.id, `${m.id} ${m.name}`])))}</select></label><button class="btn">Assign</button></form>
-      ${table(data.careTeam, [['Id', (m) => esc(m.id)], ['Name', (m) => esc(m.name)], ['Role', (m) => label(m.role)], ['Zone', (m) => esc(m.zone || 'all')]])}`, [P('GraphQL')])}</div>
-      ${card('layers', 'Next free slots', table(slots.slice(0, 30), [['Start', (s) => fmt(s.startAt)], ['Staff', (s) => esc(s.staffId)], ['Zone', (s) => esc(s.zone)], ['Type', (s) => label(s.type)]],
-    (s) => btn('Withdraw', 'slot-del', { id: s.slotId }, 'small ghost')), [P('REST')])}`);
+      <label>Début<input type="datetime-local" name="start" required></label><label>Durée (min)<input type="number" name="minutes" value="45" min="15" max="240" style="width:90px"></label><button class="btn">Publier</button></form>`)}
+      ${card('user', 'Équipe soignante', `<form data-form="assign"><label>Épisode<select name="episodeId">${data.episodes.items.map((e) => `<option value="${e.id}">${esc(e.summary && e.summary.displayName || e.id)}</option>`).join('')}</select></label>
+      <label>Membre<select name="memberId">${opts(data.careTeam.map((m) => m.id), '', Object.fromEntries(data.careTeam.map((m) => [m.id, `${m.id} ${m.name}`])))}</select></label><button class="btn">Affecter</button></form>
+      ${table(data.careTeam, [['Id', (m) => esc(m.id)], ['Nom', (m) => esc(m.name)], ['Rôle', (m) => label(m.role)], ['Zone', (m) => esc(m.zone || 'toutes')]])}`)}</div>
+      ${card('layers', 'Créneaux disponibles', table(slots.slice(0, 30), [['Début', (s) => fmt(s.startAt)], ['Personnel', (s) => esc(s.staffId)], ['Zone', (s) => esc(s.zone)], ['Type', (s) => label(s.type)]],
+    (s) => btn('Retirer', 'slot-del', { id: s.slotId }, 'small ghost')))}`);
   },
 };
 const caseRow = (c, actions = '') => `<div class="row sev-${c.severity}"><span class="dot">${icon('flag')}</span><span class="grow"><b>${esc(c.message)}</b>
-  <small>${c.patientId ? `${patientName(c.patientId)} · ` : ''}opened ${fmt(c.openedAt)} · alert to case ${c.responseSeconds}s<br>${c.actions.map((a) => `${label(a.type)} ${badge(a.status)}`).join(' · ')}${c.flags.length ? `<br>Flags: ${c.flags.map(esc).join('; ')}` : ''}</small></span>
+  <small>${c.patientId ? `${patientName(c.patientId)} · ` : ''}ouvert le ${fmt(c.openedAt)} · prise en charge en ${c.responseSeconds} s<br>${c.actions.map((a) => `${label(a.type)} ${badge(a.status)}`).join(' · ')}${c.flags.length ? `<br>À vérifier : ${c.flags.map(esc).join('; ')}` : ''}</small></span>
   ${badge(c.severity)} ${c.status ? badge(c.status) : ''}<span class="acts">${actions}</span></div>`;
 
 async function loadBoard() {
@@ -345,29 +353,26 @@ async function loadBoard() {
       summary { displayName age coverageStatus nextVisitAt lastAlertAt lastAlertSeverity } escalations(status: OPEN) { id } } } }`, { filter });
   const s = d.wardStats; const el = $('board-body'); if (!el) return;
   const pct = (x) => (x == null ? '–' : `${Math.round(x * 100)}%`);
-  el.innerHTML = `<div class="kpis"><div class="kpi"><span>Active episodes</span><b>${s.activeEpisodes}</b></div><div class="kpi"><span>Open cases</span><b>${s.openEscalations}</b></div>
-    <div class="kpi"><span>Cases in 24 h</span><b>${s.escalationsLast24h}</b></div><div class="kpi"><span>Median alert → case</span><b>${s.medianAlertToCaseSeconds ?? '–'}<small> s</small></b></div>
-    <div class="kpi"><span>Device adherence</span><b>${pct(s.deviceAdherenceRate)}</b></div><div class="kpi"><span>Risk H / M / L</span><b>${['HIGH', 'MEDIUM', 'LOW'].map((k) => (s.byRisk.find((r) => r.key === k) || { count: 0 }).count).join(' / ')}</b></div></div>
-    <p class="muted">${d.episodes.total} episode(s). Click a row to open the patient.</p>
-    ${table(d.episodes.items, [['Patient', (e) => `<b>${esc(e.summary && e.summary.displayName || e.id.slice(0, 8))}</b>`], ['Condition', (e) => label(e.condition)], ['Zone', (e) => esc(e.zone)],
-    ['Status', (e) => badge(e.status)], ['Risk', (e) => badge(e.riskLevel)], ['Open cases', (e) => e.escalations.length], ['Last alert', (e) => (e.summary && e.summary.lastAlertSeverity
-      ? `${badge(e.summary.lastAlertSeverity)} ${fmt(e.summary.lastAlertAt)}` : '')], ['Next visit', (e) => fmt(e.summary && e.summary.nextVisitAt)], ['Coverage', (e) => esc(e.summary && e.summary.coverageStatus)]],
+  el.innerHTML = `<div class="kpis"><div class="kpi"><span>Patients suivis</span><b>${s.activeEpisodes}</b></div><div class="kpi"><span>Urgences ouvertes</span><b>${s.openEscalations}</b></div>
+    <div class="kpi"><span>Urgences (24 h)</span><b>${s.escalationsLast24h}</b></div><div class="kpi"><span>Délai médian de prise en charge</span><b>${s.medianAlertToCaseSeconds ?? '–'}<small> s</small></b></div>
+    <div class="kpi"><span>Kits connectés</span><b>${pct(s.deviceAdherenceRate)}</b></div><div class="kpi"><span>Risque élevé / moyen / faible</span><b>${['HIGH', 'MEDIUM', 'LOW'].map((k) => (s.byRisk.find((r) => r.key === k) || { count: 0 }).count).join(' / ')}</b></div></div>
+    <p class="muted">${d.episodes.total} patient(s). Cliquez sur une ligne pour ouvrir le dossier.</p>
+    ${table(d.episodes.items, [['Patient', (e) => `<b>${esc(e.summary && e.summary.displayName || e.id.slice(0, 8))}</b>`], ['Pathologie', (e) => label(e.condition)], ['Zone', (e) => esc(e.zone)],
+    ['Statut', (e) => badge(e.status)], ['Risque', (e) => badge(e.riskLevel)], ['Urgences', (e) => e.escalations.length], ['Dernière alerte', (e) => (e.summary && e.summary.lastAlertSeverity
+      ? `${badge(e.summary.lastAlertSeverity)} ${fmt(e.summary.lastAlertAt)}` : '')], ['Prochaine visite', (e) => fmt(e.summary && e.summary.nextVisitAt)], ['Couverture', (e) => esc(e.summary && e.summary.coverageStatus)]],
     null, { act: 'open-episode', id: (e) => e.id })}`;
 }
 
-// Step log of one workflow, like the reference project's intervention timeline: protocol, status, duration.
 function renderWorkflow(w) {
   const el = $('wf-panel'); if (!el) return;
   const r = w.result || {};
-  const ms = (s) => (s.startedAt && s.endedAt ? `${Math.max(0, Date.parse(s.endedAt) - Date.parse(s.startedAt))} ms` : '');
   const last = w.steps.length - 1;
-  el.innerHTML = `${head('flow', `${label(w.type)} workflow`, badge(w.status))}<p class="muted mono">${esc(w.workflowId)}</p>
-    ${w.error ? `<p><b>Error:</b> ${esc(w.error)}</p>` : ''}${w.flags.length ? `<p><b>Flags:</b> ${w.flags.map(esc).join('; ')}</p>` : ''}
+  el.innerHTML = `${head('flow', `Processus ${label(w.type)}`, badge(w.status))}
+    ${w.error ? `<p><b>Erreur :</b> ${esc(w.error)}</p>` : ''}${w.flags.length ? `<p><b>Remarques :</b> ${w.flags.map(esc).join('; ')}</p>` : ''}
     <div class="list timeline">${w.steps.map((s, k) => `<div class="row ${w.status === 'RUNNING' && k === last ? 'on' : ''}"><span class="dot">${k + 1}</span>
-      <span class="grow"><b>${esc(s.name)}</b><small>${esc(s.service)}${s.attempts > 1 ? ` · ${s.attempts} attempts` : ''}${s.detail ? ` · ${esc(s.detail)}` : ''}</small></span>
-      ${P(s.protocol)} ${badge(s.status)}<span class="dur">${ms(s)}</span></div>`).join('')}</div>
-    ${r.patientId ? `<p style="margin-top:14px">Patient <span class="mono">${esc(r.patientId)}</span> · authorization <span class="mono">${esc(r.numeroAccord)}</span></p>
-      <p class="muted">Start the home kit (scenarios: hf-decompensation, copd-desaturation, hypoglycemia, offline, stable):</p><pre>${esc(r.simulatorCommand)} --scenario ${({ HEART_FAILURE: 'hf-decompensation', COPD: 'copd-desaturation', DIABETES: 'hypoglycemia' })[w.input.condition] || 'stable'}</pre>` : ''}`;
+      <span class="grow"><b>${esc(s.name)}</b><small>${esc(s.detail || '')}</small></span>
+      ${badge(s.status)}</div>`).join('')}</div>
+    ${r.patientId ? `<p class="muted" style="margin-top:14px">Patient admis — N° dossier <span class="mono">${esc(r.patientId)}</span>, accord CNAM <span class="mono">${esc(r.numeroAccord)}</span>.</p>` : ''}`;
 }
 async function trackWorkflow(id) {
   for (;;) {
@@ -385,27 +390,26 @@ function showSoap(target, r) {
   else if (root) {
     const simple = [...root.children].filter((c) => !c.children.length);
     const groups = [...root.children].filter((c) => c.children.length);
-    html = table(simple, [['Field', (c) => esc(c.localName)], ['Value', (c) => (/^(ACCORDE|RECONNUE|REFUSE|ANNULE|EN_ETUDE|NON_RECONNUE)$/.test(c.textContent) ? badge(c.textContent) : esc(c.textContent))]]);
+    html = table(simple, [['Champ', (c) => esc(c.localName)], ['Valeur', (c) => (/^(ACCORDE|RECONNUE|REFUSE|ANNULE|EN_ETUDE|NON_RECONNUE)$/.test(c.textContent) ? badge(c.textContent) : esc(c.textContent))]]);
     const byName = groups.reduce((m, g) => ({ ...m, [g.localName]: [...(m[g.localName] || []), g] }), {});
     Object.entries(byName).forEach(([name, items]) => {
       const cols = [...items[0].children].filter((c) => !c.children.length).map((c) => [c.localName, (it) => esc((it.getElementsByTagNameNS('*', c.localName)[0] || {}).textContent)]);
       html += `<p><b>${esc(name)}</b></p>${table(items, cols)}`;
     });
   }
-  $(target).innerHTML = `<div style="margin-top:12px">${html}</div><details><summary>SOAP request (WS-Security header included)</summary><pre>${esc(r.request)}</pre></details>
-    <details><summary>SOAP response</summary><pre>${esc(r.response)}</pre></details>`;
+  $(target).innerHTML = html ? `<div style="margin-top:12px">${html}</div>` : '<p class="empty">Aucune donnée.</p>';
 }
 
 // ---------- actions (buttons) and forms ----------
 const ACT = {
   recheck: () => go('care'),
-  'visit-set': async (d) => { await rest('PATCH', `/visits/${d.id}`, { status: d.s }); toast(`Visit ${d.s.toLowerCase()}`); go(S.tab); },
-  'visit-cancel': async (d) => { await rest('DELETE', `/visits/${d.id}`); toast('Visit cancelled'); go(S.tab); },
+  'visit-set': async (d) => { await rest('PATCH', `/visits/${d.id}`, { status: d.s }); toast('Visite mise à jour'); go(S.tab); },
+  'visit-cancel': async (d) => { await rest('DELETE', `/visits/${d.id}`); toast('Visite annulée'); go(S.tab); },
   'visit-move': (d) => { S.moving = d.id; S.bookType = d.type; go('book'); },
   'move-cancel': () => { S.moving = null; go('book'); },
   'slot-book': async (d) => {
-    if (S.moving) { await rest('PATCH', `/visits/${S.moving}`, { slotId: d.id }); S.moving = null; toast('Visit moved'); }
-    else { await rest('POST', '/visits', { patientId: S.who, type: S.bookType, slotId: d.id }); toast('Visit requested'); }
+    if (S.moving) { await rest('PATCH', `/visits/${S.moving}`, { slotId: d.id }); S.moving = null; toast('Visite déplacée'); }
+    else { await rest('POST', '/visits', { patientId: S.who, type: S.bookType, slotId: d.id }); toast('Visite demandée'); }
     go('care');
   },
   'tour-day': (d) => { S.tourDate = d.d; go('tour'); },
@@ -413,23 +417,23 @@ const ACT = {
   'notif-read': async (d) => { await rest('PATCH', `/notifications/${d.id}`, { read: true }); go('care'); },
   'report-del': async (d) => { await rest('DELETE', `/symptom-reports/${d.id}`); go('checkin'); },
   'supply-del': async (d) => { await rest('DELETE', `/supply-requests/${d.id}`); go('supplies'); },
-  'slot-del': async (d) => { await rest('DELETE', `/visit-slots/${d.id}`); toast('Slot withdrawn'); go('capacity'); },
+  'slot-del': async (d) => { await rest('DELETE', `/visit-slots/${d.id}`); toast('Créneau retiré'); go('capacity'); },
   'open-episode': (d) => { S.episodeId = d.id; go('p360'); },
   'open-workflow': async (d) => { renderWorkflow(await orch('GET', `/workflows/${d.id}`)); $('wf-panel').scrollIntoView({ behavior: 'smooth' }); },
   'case-resolve': async (d) => {
-    const note = window.prompt('Resolution note'); if (note === null) return;
+    const note = window.prompt('Note de clôture'); if (note === null) return;
     await gql('mutation($id: ID!, $n: String) { updateEscalationCase(id: $id, input: { status: RESOLVED, resolutionNote: $n }) { id } }', { id: d.id, n: note });
-    toast('Case resolved'); go('escalations');
+    toast('Cas clôturé'); go('escalations');
   },
   'alert-handled': async (d) => {
     const [a] = await grpc('AcknowledgeAlert', 'AlertAck', 'Alert', { alertId: d.id, actor: S.user.username, handled: true });
-    Object.assign(S.alertItems.find((x) => x.alertId === d.id) || {}, a); S.alertDraw(); toast('Alert marked handled (gRPC-Web unary call)');
+    Object.assign(S.alertItems.find((x) => x.alertId === d.id) || {}, a); S.alertDraw(); toast('Alerte traitée');
   },
 };
 const FORM = {
   'book-type': (d) => { S.bookType = d.type; go('book'); },
-  checkin: async (d) => { await rest('POST', `/patients/${S.who}/symptom-reports`, { breathlessness: +d.breathlessness, swelling: +d.swelling, fatigue: +d.fatigue, ...(d.comment ? { comment: d.comment } : {}) }); toast('Check-in sent'); go('checkin'); },
-  supply: async (d) => { await rest('POST', `/patients/${S.who}/supply-requests`, { item: d.item, quantity: +d.quantity, ...(d.note ? { note: d.note } : {}) }); toast('Request sent'); go('supplies'); },
+  checkin: async (d) => { await rest('POST', `/patients/${S.who}/symptom-reports`, { breathlessness: +d.breathlessness, swelling: +d.swelling, fatigue: +d.fatigue, ...(d.comment ? { comment: d.comment } : {}) }); toast('Bilan envoyé'); go('checkin'); },
+  supply: async (d) => { await rest('POST', `/patients/${S.who}/supply-requests`, { item: d.item, quantity: +d.quantity, ...(d.note ? { note: d.note } : {}) }); toast('Demande envoyée'); go('supplies'); },
   'board-filter': (d) => { S.boardFilter = d; loadBoard(); },
   'pick-episode': (d) => { S.episodeId = d.id; go('p360'); },
   note: async (d) => { await gql('mutation($e: ID!, $a: String!, $t: String!) { addClinicalNote(episodeId: $e, author: $a, text: $t) { id } }', { e: S.episodeId, a: S.user.name, t: d.text }); go('p360'); },
@@ -440,7 +444,7 @@ const FORM = {
       const wf = await orch('POST', '/admissions', { identifiantUnique, numeroSejour, condition, zone: d.zone, ...(d.phone ? { phone: d.phone } : {}),
         ...(d.cgName ? { caregiver: { name: d.cgName, relation: d.cgRelation || 'family', phone: d.cgPhone || '-' } } : {}) });
       const done = await trackWorkflow(wf.workflowId);
-      toast(`Admission ${done.status.toLowerCase().replace(/_/g, ' ')}`, !done.status.startsWith('COMPLETED'));
+      toast(`Admission : ${label(done.status).toLowerCase()}`, !done.status.startsWith('COMPLETED'));
     } finally { form.querySelector('button').disabled = false; }
   },
   apci: async (d) => showSoap('apci-out', await soap('consulterStatutAPCI', { identifiantUnique: d.id, codeAffection: d.code })),
@@ -448,9 +452,9 @@ const FORM = {
   slot: async (d) => {
     const start = new Date(d.start);
     await rest('POST', '/visit-slots', { staffId: d.staffId, zone: d.zone, type: d.type, startAt: start.toISOString(), endAt: new Date(start.getTime() + d.minutes * 60000).toISOString() });
-    toast('Slot published'); go('capacity');
+    toast('Créneau publié'); go('capacity');
   },
-  assign: async (d) => { await gql('mutation($e: ID!, $m: ID!) { assignCareTeamMember(episodeId: $e, memberId: $m) { id } }', { e: d.episodeId, m: d.memberId }); toast('Member assigned'); },
+  assign: async (d) => { await gql('mutation($e: ID!, $m: ID!) { assignCareTeamMember(episodeId: $e, memberId: $m) { id } }', { e: d.episodeId, m: d.memberId }); toast('Membre affecté'); },
 };
 document.addEventListener('click', async (e) => {
   const el = e.target.closest('[data-act]'); if (!el) return;
@@ -477,7 +481,7 @@ async function go(tab) {
   S.tab = tab;
   $('tabs').innerHTML = tabs.map(([k, t, ic]) => `<button class="${k === tab ? 'on' : ''}" data-tab="${k}">${icon(ic)}${t}</button>`).join('');
   if (waiting) return waitForAdmission(render);
-  try { await V[tab](render); } catch (err) { render(card('siren', 'Something went wrong', `<p>${badge('FAILED')} ${esc(err.message)}</p>`)); }
+  try { await V[tab](render); } catch (err) { render(card('siren', 'Erreur', `<p>${badge('FAILED')} ${esc(err.message)}</p>`)); }
 }
 // A patient's own ACTIVE record (the REST service returns only theirs); it appears when the admission workflow completes.
 async function findMyRecord() {
@@ -487,8 +491,8 @@ async function findMyRecord() {
 }
 // Not admitted yet: one tab, and the page checks again every 5 s so it opens by itself after the admission.
 function waitForAdmission(render) {
-  render(card('home', 'Not in the virtual ward yet', `<p class="empty">Your visits, check-ins, supplies and live readings appear here once the ward administrator has admitted you.
-    This page checks again every 5 seconds.</p>${btn('Check now', 'recheck')}`));
+  render(card('home', 'Suivi pas encore activé', `<p class="empty">Vos visites et signes vitaux apparaîtront ici après admission par l'administrateur.
+    Cette page se met à jour toutes les 5 secondes.</p>${btn('Actualiser', 'recheck')}`));
   const t = setInterval(async () => { try { await findMyRecord(); if (S.who) go('care'); } catch { /* next try */ } }, 5000);
   live.push({ close: () => clearInterval(t) });
 }
@@ -496,7 +500,7 @@ $('tabs').addEventListener('click', (e) => { const b = e.target.closest('[data-t
 
 // ---------- sign-in and session ----------
 const DEMO = [['patient.bensalah', 'patient123', 'Patient', 'Mohamed Ben Salah'], ['patient.trabelsi', 'patient123', 'Patient', 'Amira Trabelsi'],
-  ['nurse.hamdi', 'nurse123', 'Nurse', 'Rania Hamdi · NUR-01'], ['dr.ayari', 'doctor123', 'Physician', 'Dr Nadia Ayari · PHY-01'], ['admin.ward', 'admin123', 'Administrator', 'Leila Mansour']];
+  ['nurse.hamdi', 'nurse123', 'Infirmière', 'Rania Hamdi · NUR-01'], ['dr.ayari', 'doctor123', 'Médecin', 'Dr Nadia Ayari · PHY-01'], ['admin.ward', 'admin123', 'Admin', 'Leila Mansour']];
 const initials = (name) => name.split(/\s+/).map((w) => w[0]).join('').slice(0, 2).toUpperCase();
 function showLogin(message = '') {
   stopLive();
@@ -516,18 +520,19 @@ $('login-form').addEventListener('submit', async (e) => {
   finally { b.disabled = false; }
 });
 $('logout').innerHTML = icon('logout');
-$('logout').addEventListener('click', async () => { stopLive(); await auth.logout(); showLogin('You are signed out.'); });
+$('logout').addEventListener('click', async () => { stopLive(); await auth.logout(); showLogin('Vous êtes déconnecté.'); });
 
 async function startApp() {
   const u = auth.user();
-  if (!u.role) { await auth.logout(); return showLogin('This account has no HomeWard role.'); }
+  if (!u.role) { await auth.logout(); return showLogin('Ce compte n’a pas de rôle HomeWard.'); }
   Object.assign(S, { user: u, role: u.role, who: '', episodeId: '', patients: {}, moving: null });
   $('login').hidden = true; $('app').hidden = false;
   $('me-avatar').textContent = initials(u.name); $('me-name').textContent = u.name; $('me-role').textContent = ROLE_LABEL[u.role] + (u.staffId ? ` · ${u.staffId}` : '');
   const h = new Date().getHours();
-  $('hello-title').textContent = `Good ${h < 12 ? 'morning' : h < 18 ? 'afternoon' : 'evening'}, ${u.firstName}`;
+  const salut = h < 12 ? 'Bonjour' : h < 18 ? 'Bon après-midi' : 'Bonsoir';
+  $('hello-title').textContent = `${salut}, ${u.firstName}`;
   $('hello-sub').textContent = SUBTITLE[u.role];
-  $('today').innerHTML = `${icon('calendar')} ${new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}`;
+  $('today').innerHTML = `${icon('calendar')} ${new Date().toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', year: 'numeric' })}`;
   if (u.role === 'patient') await findMyRecord(); // a patient only receives their own records (checked by the REST service)
   else { await loadPatients(); if (u.role !== 'admin') S.who = u.staffId || ''; }
   go(TABS[S.role][0][0]);
@@ -535,6 +540,6 @@ async function startApp() {
 
 (async () => {
   initGrpc(await protobuf.load('/proto/telemetry.proto'), { getToken: auth.token, unauthorized: () => auth.expired() }); // protobuf: global from vendor/
-  if (auth.restore(() => showLogin('Your session has expired. Please sign in again.'))) await startApp();
+  if (auth.restore(() => showLogin('Votre session a expiré. Reconnectez-vous.'))) await startApp();
   else showLogin();
 })().catch((e) => { $('login').hidden = false; $('login-error').textContent = e.message; });

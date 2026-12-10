@@ -1,15 +1,14 @@
 /* HomeWard design: light clinical dashboard (white rounded cards, royal-blue accent, big numbers
    with bar sparklines) and a deep-navy "vital" card for the patient's live readings. */
 :root {
-  --page: #eceff5; --surface: #f6f7fb; --card: #ffffff; --ink: #141a2e; --muted: #6b7489; --line: #e8ebf2;
-  --accent: #3651e8; --accent-2: #2337c4; --accent-soft: #eef1ff; --navy: #0d1f4f; --navy-2: #1640a8;
-  --soap: #7c4ddb; --rest: #ea6a1f; --graphql: #d6357f; --grpc: #0e9f8a; --orch: #475569;
+  --page: #e8f0ee; --surface: #f4f9f8; --card: #ffffff; --ink: #0f2926; --muted: #5c6f6b; --line: #dce8e5;
+  --accent: #0d7a6f; --accent-2: #065a52; --accent-soft: #e0f2ef; --navy: #0a3d38; --navy-2: #0d7a6f;
   --watch: #b7791f; --urgent: #e8590c; --critical: #e03131; --ok: #2f9e44;
   --radius: 22px; --shadow: 0 1px 2px rgba(20, 26, 46, .04), 0 8px 24px rgba(20, 26, 46, .05);
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; }
-body { font: 14px/1.5 Inter, "Segoe UI", system-ui, -apple-system, Roboto, sans-serif; color: var(--ink); background: var(--page); }
+body { font: 14px/1.55 "DM Sans", "Segoe UI", system-ui, sans-serif; color: var(--ink); background: var(--page); }
 [hidden] { display: none !important; }
 h1, h2, h3 { letter-spacing: -.01em; }
 .muted { color: var(--muted); }
@@ -22,14 +21,13 @@ svg.i { width: 18px; height: 18px; flex: none; }
 .logo.light { color: #fff; } .logo.light .logo-mark { background-color: rgba(255,255,255,.18); }
 
 /* ---------- sign-in ---------- */
-.login { min-height: 100vh; display: grid; place-items: center; padding: 24px; background: radial-gradient(1200px 600px at 10% 0%, #dfe5ff 0, transparent 60%), var(--page); }
+.login { min-height: 100vh; display: grid; place-items: center; padding: 24px; background: radial-gradient(1000px 500px at 15% 0%, #b8e0d8 0, transparent 55%), var(--page); }
 .login-card { width: min(1040px, 100%); display: grid; grid-template-columns: 1.05fr 1fr; background: var(--card); border-radius: 28px; box-shadow: var(--shadow); overflow: hidden; }
-.login-art { padding: 40px; color: #fff; background: linear-gradient(150deg, #1d3fd1 0%, #0d1f4f 100%); position: relative; }
+.login-art { padding: 40px; color: #fff; background: linear-gradient(155deg, #0d7a6f 0%, #0a3d38 55%, #062b27 100%); position: relative; }
+.login-art .benefits { list-style: none; padding: 0; margin: 28px 0 0; display: grid; gap: 10px; }
+.login-art .benefits li { background: rgba(255,255,255,.12); border: 1px solid rgba(255,255,255,.18); border-radius: 14px; padding: 12px 16px; font-size: 14px; }
 .login-art h1 { font-size: 38px; line-height: 1.1; margin: 48px 0 12px; }
 .login-art p { opacity: .8; max-width: 380px; }
-.login-art ul { list-style: none; padding: 0; margin: 28px 0 0; display: grid; gap: 10px; }
-.login-art li { background: rgba(255,255,255,.1); border: 1px solid rgba(255,255,255,.14); border-radius: 14px; padding: 10px 14px; }
-.login-art li b { display: inline-block; min-width: 72px; }
 .pulse { width: 100%; height: 70px; margin-top: 20px; }
 .pulse path { fill: none; stroke: #ff8a8a; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; filter: drop-shadow(0 0 6px rgba(255,120,120,.6)); }
 .login-form { padding: 40px; display: flex; flex-direction: column; }
@@ -73,9 +71,7 @@ main { display: grid; gap: 18px; }
 .panel-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
 .panel-head .end { margin-left: auto; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .ico { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); flex: none; }
-.proto { font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; border: 1px solid currentColor; letter-spacing: .02em; background: #fff; white-space: nowrap; }
-.proto.SOAP { color: var(--soap); } .proto.REST { color: var(--rest); } .proto.GraphQL { color: var(--graphql); }
-.proto.gRPC, .proto.gRPC-Web { color: var(--grpc); } .proto.internal, .proto.Orchestrator, .proto.Keycloak { color: var(--orch); }
+.readings-wrap { max-width: 560px; }
 .badge { font-size: 11px; font-weight: 600; padding: 2px 9px; border-radius: 999px; background: #eef0f5; color: #3b4357; white-space: nowrap; }
 .badge.WATCH, .badge.MEDIUM { background: #fff4db; color: var(--watch); } .badge.URGENT, .badge.HIGH { background: #ffeadb; color: var(--urgent); }
 .badge.CRITICAL, .badge.FAILED, .badge.REJECTED, .badge.ESCALATED, .badge.MISSED { background: #ffe3e3; color: var(--critical); }
@@ -120,7 +116,7 @@ main { display: grid; gap: 18px; }
 .row .dot { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; background: var(--surface); border: 1px solid var(--line); flex: none; font-weight: 700; font-size: 13px; color: var(--accent-2); }
 .row .grow { flex: 1; min-width: 0; } .row .grow b { display: block; font-weight: 600; } .row .grow small { color: var(--muted); }
 .row .acts { display: flex; gap: 6px; flex-wrap: wrap; justify-content: end; }
-.row.on { background: linear-gradient(135deg, #4964f2, var(--accent-2)); color: #fff; border-color: transparent; }
+.row.on { background: linear-gradient(135deg, #149484, var(--accent-2)); color: #fff; border-color: transparent; }
 .row.on small, .row.on .muted { color: rgba(255,255,255,.8); } .row.on .dot { background: rgba(255,255,255,.18); border-color: transparent; color: #fff; }
 .row.sev-CRITICAL { border-left: 5px solid var(--critical); } .row.sev-URGENT { border-left: 5px solid var(--urgent); } .row.sev-WATCH { border-left: 5px solid var(--watch); }
 .timeline .row { padding: 8px 12px; }
@@ -130,7 +126,7 @@ main { display: grid; gap: 18px; }
 .days { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
 .days button { width: 54px; padding: 10px 0; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); font: inherit; cursor: pointer; display: grid; gap: 2px; justify-items: center; color: var(--muted); }
 .days button b { font-size: 16px; color: var(--ink); }
-.days button.on { background: linear-gradient(180deg, #4964f2, var(--accent-2)); color: #fff; border-color: transparent; } .days button.on b { color: #fff; }
+.days button.on { background: linear-gradient(180deg, #149484, var(--accent-2)); color: #fff; border-color: transparent; } .days button.on b { color: #fff; }
 .slots { display: grid; gap: 14px; }
 .slots h3 { margin: 0 0 6px; font-size: 13px; color: var(--muted); font-weight: 600; }
 .slot-chips { display: flex; gap: 8px; flex-wrap: wrap; }

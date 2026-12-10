@@ -36,11 +36,11 @@ export async function call(method, requestType, responseType, payload, { onMessa
       ...(token() ? { authorization: `Bearer ${token()}` } : {}) },
     body: frame(Req.encode(Req.fromObject(payload)).finish()),
   });
-  if (res.status === 401) { onUnauthorized(); throw new Error('Session expired: please sign in again'); }
-  if (res.status === 403) throw new Error('Access denied by the gateway');
+  if (res.status === 401) { onUnauthorized(); throw new Error('Session expirée : reconnectez-vous'); }
+  if (res.status === 403) throw new Error('Accès refusé');
   if (!res.ok) throw new Error(`gateway HTTP ${res.status}`);
   const status = res.headers.get('grpc-status'); // trailers-only error responses
-  if (status === '16') { onUnauthorized(); throw new Error('Session expired: please sign in again'); }
+  if (status === '16') { onUnauthorized(); throw new Error('Session expirée : reconnectez-vous'); }
   if (status && status !== '0') throw new Error(decodeURIComponent(res.headers.get('grpc-message') || `gRPC status ${status}`));
   const reader = res.body.getReader();
   const messages = [];

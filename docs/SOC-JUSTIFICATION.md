@@ -15,7 +15,7 @@ Legend: **CDC** = imposed by the cahier des charges · **Choice** = our decision
 | Single responsibility (bounded context) | Each service owns one domain: coverage and certified documents; patient-facing resources; care coordination; real-time telemetry; process logic | `services/*/server.js` |
 | Loose coupling | S1–S4 never call each other. Only S5 combines them, so a change inside one service cannot break another (CDC Part A: "relativement indépendants") | `services/care-orchestrator/` |
 | Database per service | Each service has its own SQLite database in its own volume; no other service can read it | `DB_PATH`, compose volumes |
-| Autonomy | Each service starts, fails and is restarted alone; `E2E-3` and `E2E-7` stop one service while the others keep working | `scripts/e2e.mjs --chaos` |
+| Autonomy | Each service has its own container and can be restarted alone (`docker compose restart <service>`) | `docker-compose.yml` |
 
 **Rejected:** a shared database (hidden coupling through tables), and GraphQL resolvers that call the other services (that would turn S3 into a second, hidden orchestrator with cascading failures).
 
@@ -30,8 +30,7 @@ The roles are imposed by CDC §II. What we chose is how to use each protocol so 
   - document/literal wrapped style, so every message is validated by an XSD element;
   - 7 operations: an APCI coverage check, the full prior-authorization lifecycle (request, check, amend, cancel), a certified discharge summary and a readmission request;
   - typed SOAP faults (`LegacyFault` with a code), declared in the WSDL;
-  - a WS-Security UsernameToken on every call, with two accounts: the orchestrator can write, the administrator's coverage desk can only read (a write attempt from the desk gets a 403 `NonAutorise` fault);
-  - a `CorrelationId` SOAP header, logged by the service.
+  - a WS-Security UsernameToken on every call, with two accounts: the orchestrator can write, the administrator's coverage desk can only read (a write attempt from the desk gets a 403 `NonAutorise` fault).
 - **"Certified data":** the discharge summary carries an HMAC-SHA256 signature over its key fields. The orchestrator verifies it before admitting the patient (integrity and authenticity).
 - **Inspired by official nomenclature (professor's hint):** CNAM insured ID, APCI conditions, the AP1 prior-approval procedure, ICD-10 codes, key letter + coefficient for acts (AMI, V), coverage rate.
 - **Files:** `contracts/wsdl/legacy-bridge.wsdl`, `services/legacy-bridge/server.js`.
@@ -43,8 +42,7 @@ The roles are imposed by CDC §II. What we chose is how to use each protocol so 
   - resource-oriented URIs and plural nouns, with nested sub-resources (`/patients/{id}/caregivers`);
   - correct verbs, including an idempotent `PUT` for creation by the orchestrator;
   - meaningful status codes: 201 + `Location`, 204, 400 contract violation, 404, 409 invalid state transition or slot taken, 422 business rule;
-  - a visit lifecycle enforced server-side;
-  - an `Idempotency-Key` header on `POST /visits`: a repeated request returns the first booking with an `Idempotent-Replay: true` header instead of booking twice (checked through the gateway). The orchestrator sends a key on every booking, so its retries are safe.
+  - a visit lifecycle enforced server-side.
 - **Contract enforced at runtime:** `express-openapi-validator` rejects any request that does not match `homecare-portal.yaml` (unknown fields, wrong formats, out-of-range values) before it reaches the code. Swagger UI is served at `/api/docs`.
 - **Files:** `contracts/openapi/homecare-portal.yaml`, `services/homecare-portal/server.js`.
 
@@ -56,8 +54,7 @@ The roles are imposed by CDC §II. What we chose is how to use each protocol so 
   - nested queries, for example episode → care plan → rules → team → cases;
   - dynamic filters, pagination and aggregated KPIs (`wardStats`) in the same request as the list;
   - mutations for the episode and case lifecycles;
-  - a subscription (`escalationOpened`) pushed to the browser over Server-Sent Events, so the board updates live;
-  - DataLoader batching, so a list of 50 episodes costs one batched lookup of care teams and cases instead of 50 separate ones (the N+1 problem).
+  - a subscription (`escalationOpened`) pushed to the browser over Server-Sent Events, so the board updates live.
 - **Read model:** the patient summary is a denormalized copy maintained by the orchestrator. It is eventually consistent, which is acceptable for a dashboard; live vitals never go through S3.
 - **Files:** `contracts/graphql/virtual-ward.graphqls`, `services/virtual-ward/server.js`.
 
@@ -73,7 +70,7 @@ The roles are imposed by CDC §II. What we chose is how to use each protocol so 
 | Server streaming | `SubscribeAlerts`, `WatchVitals` | orchestrator (WF-2 trigger), browser |
 | Bidirectional | `DeviceSession`: readings go up; commands go down (for example "sample twice as often" after an URGENT or CRITICAL escalation) | device simulator (default mode) |
 
-- **Also used:** deadlines on every unary call, metadata for the correlation ID, standard status codes (`NOT_FOUND`, `INVALID_ARGUMENT`, `UNAVAILABLE`) mapped to retry decisions.
+- **Also used:** a deadline on every unary call from the orchestrator, and standard status codes (`NOT_FOUND`, `INVALID_ARGUMENT`, `PERMISSION_DENIED`).
 - **Rule engine:** four rule types (threshold, sustained, trend, missing data); sustained and trend windows use the measurement time, not the arrival time. De-duplication at the source: no new alert while one is unacknowledged, plus a cooldown.
 - **Files:** `contracts/proto/telemetry.proto`, `services/telemetry-hub/server.js`.
 
@@ -94,52 +91,43 @@ The CDC's documentation requirement (R9) is therefore met by the contracts thems
 
 **Choice: central orchestration rather than event choreography.** Part A asks for an integrator that "centralizes the calls". One owner of the process is easier to test, monitor and explain, and its step log shows the whole process on one screen.
 
-### WF-1: admission (saga)
+### WF-1: admission
 
-The admission crosses SOAP → SOAP → SOAP → REST → GraphQL → gRPC → REST → GraphQL → REST.
+The admission is a plain sequence of calls, written as one function (`admission()` in `services/care-orchestrator/workflows.js`):
+SOAP → SOAP → SOAP → REST → GraphQL → gRPC → REST → GraphQL → REST.
 
-| Technique | Why | Evidence |
+| Rule | Why | Evidence |
 | --- | --- | --- |
-| Check before creating | The three SOAP steps only read or request, so a coverage refusal leaves nothing to undo | `E2E-2` |
-| Compensating actions | Each step that creates something registers its undo; on failure, the undos run in reverse order | `E2E-3` (hub stopped at step 6): episode cancelled, portal profile deactivated, authorization cancelled |
-| Pivot step | After the visits are booked, the saga only moves forward (retries, no compensation) | `workflows.js` |
-| Long-running legacy decision | An authorization "under review" is polled (6 polls, 1.5 s apart); if it stays pending, the workflow ends `PENDING_COVERAGE` and nothing is created in S2–S4 | the COPD patient: approved after polling with the default 4 s review; ends `PENDING_COVERAGE` with `LEGACY_REVIEW_SECONDS=30` (tested) |
-| Idempotency | The orchestrator generates the patient ID (idempotent `PUT`); every `POST` carries an idempotency key | `E2E-1`, retries |
+| Check before creating | The three SOAP steps only read or request, so a coverage refusal leaves nothing to clean up | `E2E-2` |
+| Legacy decision that takes time | An authorization "under review" is checked again (6 times, 1.5 s apart); if it stays pending, the workflow ends `PENDING_COVERAGE` and nothing is created in S2–S4 | the COPD patient (Hedi Gharbi): approved after a few checks |
+| Every step is saved | Each call is stored with its status and detail, so the admin screen shows the progress | `E2E-1` |
 
-### WF-2: escalation (event-driven, data-driven)
+### WF-2: escalation (started by an event)
 
-- **Trigger:** a long-lived gRPC server stream from the hub. Unacknowledged alerts are replayed when the stream reconnects.
-- **At-least-once delivery, made safe:**
-  - de-duplication by alert ID;
-  - one queue per patient, so alerts for the same patient are processed in order;
-  - correlation, so a repeated alert joins the open case instead of booking another visit (`E2E-8`).
-- **The protocol is data:** the escalation actions per severity are stored in the patient's care plan (S3), read at run time and mapped to protocol calls. Changing a protocol needs no code change. The three branches are tested: WATCH asks for a check-in (`E2E-6`), URGENT checks coverage and books a visit (`E2E-4`), CRITICAL requests a bed and a teleconsultation now (`E2E-5`).
-- **Graceful degradation:** if the legacy system is down, the urgent visit is still booked and the case is flagged "coverage to regularize" (`E2E-7`). Patient safety comes before administration.
-- **Same shape as the reference project's intervention workflow** (a validated project): the step log reads the same way, one line per service call with its protocol, status and duration.
+- **Trigger:** a long-lived gRPC server stream from the hub. Unacknowledged alerts are sent again when the stream reconnects.
+- **No duplicates:** alerts are handled one after the other; an alert already handled is skipped; a repeated alert for the same problem joins the open case instead of booking another visit (`E2E-8`).
+- **Actions depend on the severity** (simple `if` blocks): WATCH asks for a check-in (`E2E-6`), URGENT checks coverage and books an urgent visit (`E2E-4`), CRITICAL reserves a bed and starts a teleconsultation (`E2E-5`).
+- **A failing action does not block the others:** it is recorded as FAILED on the case and the workflow ends `COMPLETED_WITH_FLAGS`, so the care team follows up by hand. Patient safety comes before administration.
 
 | Reference workflow | HomeWard WF-2 | Protocol |
 | --- | --- | --- |
 | Receive the alert | Receive alert (SubscribeAlerts stream) | gRPC |
 | Merge alerts of the same patient | Look for an open case; attach if same rule or same/higher severity | GraphQL |
 | Patient record | Load care protocol; read patient profile | GraphQL, REST |
-| Check CNAM rights | Check prior authorization; amendment for the urgent act | SOAP |
+| Check CNAM rights | Check prior authorization | SOAP |
 | Ambulance (critical) / urgent appointment (high) | Bed request + teleconsultation now (CRITICAL) / urgent nurse visit (URGENT) / check-in request (WATCH) | SOAP, REST |
 | Sync the dashboard | Open the escalation case on the ward board (pushed to open boards) | GraphQL |
-| Acknowledge the alert | Acknowledge alert; intensify monitoring | gRPC |
-| An emergency is never blocked by insurance | Same rule: legacy down → visit booked, case flagged | n/a |
+| Acknowledge the alert | Acknowledge alert | gRPC |
 
-  Differences are on purpose: our protocol per severity is data in the care plan (not code), and correlation is persisted in the cases (not an in-memory time window), so it survives a restart.
+### Kept simple on purpose
 
-### Cross-cutting rules
-
-- **Timeouts** on every call (4–5 s), exponential backoff, and retries only for retryable errors (network errors, timeouts, HTTP 5xx, gRPC `UNAVAILABLE` or `DEADLINE_EXCEEDED`). Business errors such as a SOAP business fault, a 4xx or a GraphQL error are never retried.
-- **Correlation:** the workflow ID travels as an HTTP header (REST, GraphQL), a SOAP header and gRPC metadata. Every service logs it; Envoy adds an `x-request-id`.
-- **Persistence:** every workflow and step (status, attempts, timestamps, detail) is stored. The admin workflow monitor reads it.
+- One small function per protocol in `clients.js` (`callSoap`, `callRest`, `callGraphql`, `callGrpc`), with a timeout on SOAP and gRPC calls.
+- No automatic retries and no automatic "undo" of earlier steps: if a step fails, the workflow is marked FAILED with the error message, which the administrator sees on screen.
+- Every workflow and step is stored in the orchestrator's database; the admin screen reads it.
 
 **Rejected:**
-- A BPMN engine (Camunda, Flowable): a heavy dependency the CDC does not need. The processes are documented as BPMN in the report and implemented as an explicit state machine.
+- A BPMN engine (Camunda, Flowable): a heavy dependency the CDC does not need.
 - A message broker (Kafka, RabbitMQ): the gRPC alert stream already carries the only events.
-- Two-phase commit: not available across SOAP, REST, GraphQL and gRPC; the saga is the standard answer.
 
 ## 5. API gateway (Part B, R7.1)
 
@@ -171,13 +159,12 @@ The admission crosses SOAP → SOAP → SOAP → REST → GraphQL → gRPC → R
 - **Each of the four protocols is consumed directly from a screen:**
   - REST: visits, check-ins, supplies, nurse tour;
   - GraphQL: ward board, patient 360, cases, notes, team, plus a live subscription;
-  - SOAP: the coverage desk builds the envelope and WS-Security header by hand, and shows the raw XML for teaching;
+  - SOAP: the coverage desk sends a SOAP envelope with a WS-Security header and shows the answer as a readable table (the raw XML is shown with SoapUI during the demo);
   - gRPC-Web: live vitals, the alert feed, and "mark handled".
 - **Composite actions go through the orchestrator:** admission and the workflow monitor.
 - **Sign-in:** the client posts the credentials to Keycloak's token endpoint through the gateway (`/auth`, same origin), keeps the tokens in `sessionStorage`, refreshes the access token before it expires and signs out at Keycloak. Every call (fetch, gRPC-Web, the GraphQL subscription read with `fetch`) carries `Authorization: Bearer`. The role in the token decides the menus; the gateway and the services enforce it again, so hiding a menu is not the security.
-- **Design:** a light dashboard (white rounded cards, blue accent, big numbers with bar sparklines) and a navy "vital" card for the patient's live readings, inspired by the two reference designs.
+- **Design:** a French, healthcare-styled dashboard (teal palette, cards, big numbers) with a dark "vital signs" card for the patient. The screens look like a real product: no protocol badges, commands or raw messages. The protocols are demonstrated separately with SoapUI, Postman and grpcurl (see the README).
 - **No framework and no build step:** one HTML page, three ES modules (`app.js` for the screens, `auth.js` for sign-in, `grpc-web.js` for gRPC-Web framing) and protobufjs. The CDC asks for a web client, not a framework; this keeps the code small and readable.
-- **Every panel names the protocol it uses,** so the demo shows the architecture.
 
 ## 7. Data and identifiers
 
@@ -187,7 +174,7 @@ The admission crosses SOAP → SOAP → SOAP → REST → GraphQL → gRPC → R
   - `identifiantUnique` (CNAM);
   - `numeroAccord` (AP1-…);
   - `episodeId`, `alertId`, `caseId`;
-  - `workflowId`, used as the correlation ID.
+  - `workflowId` (one per business process).
 - **Why SQLite (`node:sqlite`) rather than PostgreSQL:** it keeps database-per-service with zero extra containers or drivers, and each database is a file in the service's own volume. Swapping to PostgreSQL per service is a local change, because no service shares a schema.
 - **All data is synthetic.**
 
@@ -218,7 +205,7 @@ The admission crosses SOAP → SOAP → SOAP → REST → GraphQL → gRPC → R
 **The plan suggested Java/Spring; the implementation uses Node.js 22.** We changed it to keep the code small, as asked:
 
 - the Node libraries load each contract at runtime (WSDL, OpenAPI, SDL, `.proto`), so there is no code generation step;
-- each protocol service is one file of 190–300 lines, and the orchestrator is three files of about 480 lines in total;
+- each protocol service is one file of 200–350 lines, and the orchestrator is three short files where each workflow reads top to bottom;
 - the contract-first, SOAP/REST/GraphQL/gRPC and orchestration principles are exactly the same.
 
 Heterogeneity is still demonstrated: a Python device kit, a browser client and a Node server all interoperate through the shared contracts.
@@ -232,7 +219,7 @@ Heterogeneity is still demonstrated: a Python device kit, a browser client and a
 | R3 single web client | `web/` | screens for patients, practitioners (nurse, physician) and administrators |
 | R4 practitioners, patients, administrators | Keycloak roles PATIENT, NURSE, PHYSICIAN, ADMIN; one menu per role | `E2E-9`, demo scenario steps 4 and 12 |
 | R5.1–R5.4 protocol roles | sections 2.1–2.4 above | contracts + tests |
-| R6 orchestrated business process | WF-1 saga, WF-2 escalation | `E2E-1`…`E2E-8` |
+| R6 orchestrated business process | WF-1 admission, WF-2 escalation | `E2E-1`…`E2E-8` |
 | R7.1 API gateway | Envoy, only published ports | `gateway/envoy.yaml`, compose |
 | R7.2 client through the gateway | same origin; gRPC-Web | browser network tab |
 | R8 Docker per microservice | 8 Dockerfiles + compose | repository |
@@ -243,7 +230,7 @@ Heterogeneity is still demonstrated: a Python device kit, a browser client and a
 - Readings are kept in memory in the hub (profiles and alerts are persisted); a time-series database is out of scope.
 - Sign-in uses the direct grant (the app's own form, as in the reference project); production would use the authorization code flow with PKCE, which the Keycloak client already allows.
 - No query depth or complexity limit on GraphQL yet (planned in the design); a Yoga plugin would add one.
-- No circuit breaker: timeouts and limited retries cover the demo, and the plan lists a breaker per service as a SHOULD.
-- If the orchestrator crashes in the middle of an admission, the admission is marked FAILED but its compensations are not replayed (the undo list is kept in memory), so an administrator must clean up. Escalations are safe to re-run: the alert stays unacknowledged and is replayed, and the visit and case calls are idempotent per alert.
+- No automatic retry or undo: if a service is down in the middle of an admission, the admission is marked FAILED and what was already created stays (an administrator cleans up). A production system would add retries and compensating actions (the "saga" pattern).
+- If the orchestrator restarts during an escalation, the alert stays unacknowledged in the hub and is sent again, so the escalation runs again.
 - Clinical thresholds are illustrative and configurable, not clinical advice.
 - The legacy decision rules are simulated; real CNAM interfaces are not public.

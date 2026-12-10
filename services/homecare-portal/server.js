@@ -34,7 +34,6 @@ CREATE TABLE IF NOT EXISTS supply_requests (requestId TEXT PRIMARY KEY, patientI
   status TEXT, note TEXT, createdAt TEXT);
 CREATE TABLE IF NOT EXISTS notifications (notificationId TEXT PRIMARY KEY, patientId TEXT, audience TEXT, kind TEXT,
   text TEXT, read INTEGER, createdAt TEXT);
-CREATE TABLE IF NOT EXISTS idempotency (key TEXT PRIMARY KEY, status INTEGER, body TEXT, createdAt TEXT);
 `);
 
 // Reference availability (synthetic): zone nurses on day shifts, an on-call nurse
@@ -108,8 +107,7 @@ const SUPPLY_FLOW = { REQUESTED: ['APPROVED', 'CANCELLED'], APPROVED: ['DELIVERE
 const app = express();
 app.use(express.json());
 app.use((req, res, next) => {
-  req.cid = req.get('x-correlation-id') || req.get('x-request-id') || '-';
-  res.on('finish', () => log(`${req.method} ${req.originalUrl}`, { status: res.statusCode, correlationId: req.cid }));
+  res.on('finish', () => log(`${req.method} ${req.originalUrl}`, { status: res.statusCode }));
   next();
 });
 app.get('/health', (req, res) => res.json({ status: 'UP' }));
@@ -227,11 +225,6 @@ r.get('/visits', (req, res) => {
   res.json(mine ? rows.filter((v) => mine.includes(v.patientId)) : rows);
 });
 r.post('/visits', (req, res) => {
-  const key = req.get('Idempotency-Key');
-  if (key) {
-    const prev = one('SELECT * FROM idempotency WHERE key = ?', key);
-    if (prev) return res.status(prev.status).set('Idempotent-Replay', 'true').json(JSON.parse(prev.body));
-  }
   const b = req.body;
   const p = ownPatient(req, b.patientId);
   if (!req.who.staff && b.priority === 'URGENT') throw forbidden('Urgent visits are booked by the care team');
@@ -249,7 +242,6 @@ r.post('/visits', (req, res) => {
     authorizationNumber: b.authorizationNumber ?? null, notes: b.notes ?? null, createdAt: now(), updatedAt: now() };
   db.prepare('INSERT INTO visits VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run(...Object.values(v));
   notify(p.patientId, 'PATIENT', 'VISIT_BOOKED', `${v.type} ${priority === 'URGENT' ? '(urgent) ' : ''}on ${scheduledAt.slice(0, 16).replace('T', ' ')} UTC`);
-  if (key) db.prepare('INSERT INTO idempotency VALUES (?,?,?,?)').run(key, 201, JSON.stringify(v), now());
   res.status(201).location(`/api/v1/visits/${v.visitId}`).json(v);
 });
 const visitOr404 = (vid) => one('SELECT * FROM visits WHERE visitId = ?', vid) || (() => { throw notFound('Visit'); })();
@@ -353,7 +345,7 @@ app.use('/api/v1', r);
 // One error shape for validation errors (from the contract) and business errors.
 app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
   const status = err.status || 500;
-  if (status >= 500) log('error', { error: err.message, correlationId: req.cid });
+  if (status >= 500) log('error', { error: err.message });
   res.status(status).json({ code: err.code || (status === 400 ? 'VALIDATION' : status === 404 ? 'NOT_FOUND' : 'ERROR'), message: err.message });
 });
 app.listen(PORT, () => log(`REST API on :${PORT}/api/v1 (docs at /api/docs)`));

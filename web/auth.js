@@ -30,7 +30,7 @@ export async function login(username, password) {
   const r = await post(TOKEN_URL, { grant_type: 'password', username, password, scope: 'openid' });
   if (!r.ok) {
     const e = await r.json().catch(() => ({}));
-    throw new Error(e.error === 'invalid_grant' ? 'Wrong username or password.' : `Sign-in failed (HTTP ${r.status}).`);
+    throw new Error(e.error === 'invalid_grant' ? 'Identifiant ou mot de passe incorrect.' : `Connexion impossible (HTTP ${r.status}).`);
   }
   store(await r.json());
 }

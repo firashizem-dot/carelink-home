@@ -130,7 +130,6 @@ function check(call, need, patientId) {
 const refuse = (call, err) => { call.emit('error', err); };
 
 const unregisterOnClose = (call, fn) => { call.on('cancelled', fn); call.on('close', fn); call.on('error', fn); };
-const cid = (call) => (call.metadata.get('x-correlation-id')[0] || '-');
 
 // ---------- service implementation ----------
 const impl = {
@@ -173,7 +172,7 @@ const impl = {
         .filter((a) => matches(a, sub.f)).forEach((a) => call.write(a));
     }
     alertSubs.add(sub);
-    log('alert subscriber connected', { subscribers: alertSubs.size, correlationId: cid(call) });
+    log('alert subscriber connected', { subscribers: alertSubs.size });
     unregisterOnClose(call, () => alertSubs.delete(sub));
   },
   UpsertMonitoringProfile(call, cb) {
@@ -189,7 +188,7 @@ const impl = {
     if (session && (!prev || prev.samplingSeconds !== p.samplingSeconds)) {
       session.write({ setSampling: { samplingSeconds: p.samplingSeconds, reason: 'monitoring profile updated' } });
     }
-    log('profile upserted', { patientId: p.patientId, rules: p.rules.length, samplingSeconds: p.samplingSeconds, correlationId: cid(call) });
+    log('profile upserted', { patientId: p.patientId, rules: p.rules.length, samplingSeconds: p.samplingSeconds });
     cb(null, { patientId: p.patientId, active: true, ruleCount: p.rules.length, message: prev ? 'replaced' : 'created' });
   },
   DeactivateMonitoringProfile(call, cb) {
@@ -198,7 +197,7 @@ const impl = {
     const pid = call.request.patientId;
     const had = profiles.delete(pid);
     db.prepare('UPDATE profiles SET active = 0, updatedAt = ? WHERE patientId = ?').run(new Date().toISOString(), pid);
-    log('profile deactivated', { patientId: pid, correlationId: cid(call) });
+    log('profile deactivated', { patientId: pid });
     cb(null, { patientId: pid, active: false, ruleCount: 0, message: had ? 'deactivated' : 'no active profile' });
   },
   AcknowledgeAlert(call, cb) {

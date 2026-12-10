@@ -1,64 +1,63 @@
 <!doctype html>
-<html lang="en">
+<html lang="fr">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>HomeWard · virtual ward</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%233651e8'/%3E%3Cpath d='M6 17h5l2.5-6 4 11 3-8H26' fill='none' stroke='white' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <title>HomeWard · Suivi à domicile</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%230d7a6f'/%3E%3Cpath d='M6 17h5l2.5-6 4 11 3-8H26' fill='none' stroke='white' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="styles.css">
   <script src="vendor/protobuf.min.js"></script>
   <script type="module" src="app.js"></script>
 </head>
 <body>
-  <!-- Sign-in (Keycloak, through the gateway) -->
   <section id="login" class="login" hidden>
     <div class="login-card">
       <div class="login-art">
-        <div class="logo light"><span class="logo-mark"></span>HomeWard.</div>
-        <h1>Hospital care,<br>at home.</h1>
-        <p>A virtual ward for patients discharged home: live vitals, early warnings and a care team that acts in minutes.</p>
+        <div class="logo light"><span class="logo-mark"></span>HomeWard</div>
+        <h1>L'hôpital vous suit<br>chez vous.</h1>
+        <p>Plateforme de soins à domicile : rendez-vous, messages et surveillance des signes vitaux pour les patients chroniques après leur sortie.</p>
         <svg class="pulse" viewBox="0 0 400 90" aria-hidden="true"><path d="M0 55h120l14-30 22 58 20-70 18 52 10-10h196" /></svg>
-        <ul>
-          <li><b>gRPC</b> live vitals from the home kit</li>
-          <li><b>GraphQL</b> ward board for the care team</li>
-          <li><b>REST</b> visits, check-ins and supplies</li>
-          <li><b>SOAP</b> insurance and hospital records</li>
+        <ul class="benefits">
+          <li>Suivi infirmier et médical à domicile</li>
+          <li>Alertes en cas de dégradation</li>
+          <li>Coordination avec la CNAM et l'hôpital</li>
         </ul>
       </div>
       <div class="login-form">
-        <h2>Sign in</h2>
-        <p class="muted">Use your HomeWard account. Your role decides what you see.</p>
+        <h2>Connexion</h2>
+        <p class="muted">Compte de démonstration — le rôle définit l'écran affiché.</p>
         <form id="login-form" autocomplete="on">
-          <label>Username<input name="username" autocomplete="username" required></label>
-          <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+          <label>Identifiant<input name="username" autocomplete="username" required></label>
+          <label>Mot de passe<input name="password" type="password" autocomplete="current-password" required></label>
           <p id="login-error" class="error" role="alert"></p>
-          <button class="btn wide">Sign in <span class="arrow">→</span></button>
+          <button class="btn wide">Se connecter <span class="arrow">→</span></button>
         </form>
         <div class="demo">
-          <p class="eyebrow">Demo accounts (synthetic)</p>
+          <p class="eyebrow">Comptes démo</p>
           <div id="demo-accounts"></div>
         </div>
-        <p class="fine">Secured by Keycloak (OpenID Connect). The API gateway checks your token and your role on every call.</p>
       </div>
     </div>
   </section>
 
-  <!-- Application -->
   <div id="app" class="app" hidden>
     <header class="topbar">
-      <div class="logo"><span class="logo-mark"></span>HomeWard.</div>
+      <div class="logo"><span class="logo-mark"></span>HomeWard</div>
       <nav id="tabs" class="pills"></nav>
       <div class="me">
         <span class="avatar" id="me-avatar"></span>
         <span class="me-text"><b id="me-name"></b><small id="me-role"></small></span>
-        <button class="icon-btn" id="logout" title="Sign out" aria-label="Sign out"></button>
+        <button class="icon-btn" id="logout" title="Déconnexion" aria-label="Déconnexion"></button>
       </div>
     </header>
     <section class="hello">
       <div><h1 id="hello-title"></h1><p id="hello-sub" class="muted"></p></div>
-      <div class="hello-side"><span class="chip" id="today"></span><span class="chip soft">Synthetic data only</span></div>
+      <div class="hello-side"><span class="chip" id="today"></span></div>
     </section>
-    <main id="view"><p class="muted">Loading…</p></main>
+    <main id="view"><p class="muted">Chargement…</p></main>
   </div>
   <div id="toast" role="status" aria-live="polite"></div>
 </body>

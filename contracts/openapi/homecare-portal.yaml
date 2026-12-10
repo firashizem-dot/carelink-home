@@ -6,8 +6,7 @@ info:
     CRUD resources for patients and caregivers in the virtual ward: home visits
     (the CDC's "rendez-vous"), daily symptom check-ins, supply requests and an
     in-app inbox. Contract-first: the service validates every request against
-    this file at runtime. POST /visits accepts an Idempotency-Key header so
-    retries from the orchestrator never double-book.
+    this file at runtime.
     Security: the API gateway checks the Keycloak access token (Bearer) and the
     caller's role. Patients only reach records opened under their own CNAM
     insured ID (403 otherwise); nurses, physicians and the administrator reach
@@ -137,8 +136,6 @@ paths:
     post:
       tags: [visits]
       summary: Book a visit (slotId required except for TELECONSULTATION)
-      parameters:
-        - { in: header, name: Idempotency-Key, required: false, schema: { type: string, maxLength: 200 } }
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/VisitInput' } } }

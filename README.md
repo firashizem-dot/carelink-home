@@ -1,158 +1,299 @@
-# HomeWard: a virtual ward for hospital-at-home care
+# HomeWard — Plateforme hôpital connecté et suivi à domicile
 
-HomeWard is our Service Oriented Computing project (ING GINF, 3rd year, 2026–2027). After discharge, a hospital keeps following chronic patients at home: a home kit streams vital signs, rules detect a deterioration, and the platform reacts across four services that each speak a different protocol.
+Projet **Service Oriented Computing** (ING GINF, 3ᵉ année, 2026–2027).  
+Thème CDC : *Plateforme intelligente d'Hôpital Connecté et Suivi de Santé à Domicile*.
 
-| Service | Protocol | Role (CDC) | Port inside the network |
-| --- | --- | --- | --- |
-| S1 `legacy-bridge` | SOAP + WS-Security | certified data, insurance fund (CNAM), hospital system | 8081 |
-| S2 `homecare-portal` | REST (OpenAPI 3) | patient portal and home visits (CRUD) | 8082 |
-| S3 `virtual-ward` | GraphQL | the clinicians' dashboard | 8083 |
-| S4 `telemetry-hub` | gRPC | real-time readings and urgent alerts | 50051 |
-| S5 `care-orchestrator` | REST API, client of S1–S4 | the two business processes (WF-1 admission, WF-2 escalation) | 8084 |
+Après une sortie d'hôpital, le patient est suivi à domicile : un kit envoie les signes vitaux, le système détecte une aggravation et enchaîne les actions (couverture CNAM, visite urgente, tableau de bord médecin).
 
-An Envoy gateway is the only entry point (port 8080 for the browser, port 9090 for device kits). Keycloak signs users in (OpenID Connect): the gateway checks the token and the role on every route, and the services check that a patient only reaches their own records. One web client serves patients, nurses, physicians and administrators. All data is synthetic.
+## Conformité au cahier des charges (CDC)
 
-- **Why each choice was made:** [`docs/SOC-JUSTIFICATION.md`](docs/SOC-JUSTIFICATION.md)
-- **Demo scenario for the professor** (each CDC element, the tool, the expected result): [`docs/HomeWard-Demo-Scenario.pdf`](docs/HomeWard-Demo-Scenario.pdf), with every command in plain text in [`docs/demo-commands.txt`](docs/demo-commands.txt)
+| Exigence CDC | Notre réalisation | Statut |
+| --- | --- | --- |
+| **4 services, 4 protocoles** (SOAP, REST, GraphQL, gRPC) | `legacy-bridge` (SOAP), `homecare-portal` (REST), `virtual-ward` (GraphQL), `telemetry-hub` (gRPC) | Conforme |
+| Service 1 : droits CNAM, actes, historique certifié | Opérations WSDL : `consulterStatutAPCI`, accord préalable, synthèse de sortie signée, nomenclatures CNAM/APCI/CIM-10 | Conforme *(noms d'opérations inspirés du CDC : `verifierDroitsCNAM`, etc.)* |
+| Service 2 : portail patient, CRUD rendez-vous | OpenAPI `homecare-portal.yaml` : patients, créneaux, visites, ordonnances, profil | Conforme |
+| Service 3 : tableau de bord flexible | SDL GraphQL : épisodes, filtres, `wardStats`, requête patient 360 | Conforme |
+| Service 4 : télémétrie temps réel + alertes | `telemetry.proto` : streaming, simulateur Python (capteur IoT virtuel) | Conforme |
+| **Partie A** — orchestration d'un processus métier | `care-orchestrator` : admission (WF-1) et escalade alerte (WF-2) : gRPC → SOAP → REST → GraphQL | Conforme |
+| **Partie B** — microservices, **API Gateway**, client web, **Docker** par service | Envoy (`gateway/`), client `web/`, `docker-compose.yml`, un Dockerfile par service | Conforme |
+| Contrats : OpenAPI, WSDL, SDL GraphQL, `.proto` | Dossier `contracts/` chargé au runtime | Conforme |
 
-## Quick start (Docker)
+**Au-delà du CDC (utile pour la démo, pas obligatoire)** : authentification Keycloak, tests E2E (`scripts/e2e.mjs`), WS-Security sur SOAP. Ces éléments restent dans le code mais ne sont plus exposés dans l'interface comme un « tutoriel technique ».
+
+Justification détaillée : [`docs/SOC-JUSTIFICATION.md`](docs/SOC-JUSTIFICATION.md).
+
+---
+
+## Démarrage rapide
+
+Sur notre machine Windows, Docker est installé **dans WSL (Ubuntu)** : la commande `docker` n'existe pas dans PowerShell. On ouvre donc un terminal Ubuntu :
 
 ```bash
+wsl -d Ubuntu
+cd /mnt/c/Users/wassim/Downloads/ProjetSoc/carelink-home
 docker compose up --build -d
-docker compose ps        # keycloak and the 5 services become (healthy) after about 30 s
+docker compose ps        # attendre que tous les services soient "healthy" (~1 min, Keycloak est le plus lent)
 ```
 
-Open http://localhost:8080, sign in with a demo account (listed on the sign-in page and below) and follow the demo. To start a home kit, run the command shown at the end of an admission, for example:
+Ouvrir **http://localhost:8080** dans le navigateur Windows et se connecter avec un compte démo (liste sur l'écran de connexion).
+
+> Après une modification du dossier `web/`, reconstruire le client : `docker compose up --build -d web-client` (les fichiers sont copiés dans l'image).
+
+Guide de soutenance (ordre, quoi cliquer, quoi dire) : [`docs/PRESENTATION.md`](docs/PRESENTATION.md).
+
+### Comptes démo
+
+| Utilisateur | Mot de passe | Rôle | Usage pour la soutenance |
+| --- | --- | --- | --- |
+| `admin.ward` | `admin123` | Administrateur | Admission, couverture CNAM, processus |
+| `patient.bensalah` | `patient123` | Patient | Visites, signes vitaux |
+| `nurse.hamdi` | `nurse123` | Infirmier(ère) | Tournée, alertes |
+| `dr.ayari` | `doctor123` | Médecin | Unité virtuelle, urgences |
+
+### Scénario de soutenance (≈ 10 min)
+
+1. **admin.ward** → **Admission** : Mohamed Ben Salah (insuffisance cardiaque) → processus terminé avec succès.
+2. **patient.bensalah** → **Mon suivi** : visites planifiées.
+3. Lancer le **simulateur IoT** (voir ci-dessous).
+4. **dr.ayari** → **Alertes** / **Unité virtuelle** : alerte URGENTE (~1 min avec l'accélération temps).
+5. **dr.ayari** → **Urgences** : clôturer le cas.
+6. Montrer les **contrats** et les tests **SoapUI / Postman** (sections suivantes).
+
+### Simulateur IoT (gRPC)
+
+Le CDC demande un capteur virtuel (script). Il faut l'identifiant du patient (`<patientId>`) : il est affiché à la fin de l'admission (« Patient admis — **N° dossier** … ») et en haut de l'écran **Dossier patient** (compte médecin ou infirmier).
+
+Dans le terminal Ubuntu (WSL) :
 
 ```bash
 docker compose run --rm simulator --patient <patientId> --kit HEART_FAILURE --scenario hf-decompensation
 ```
 
-Scenarios: `stable`, `hf-decompensation`, `copd-desaturation`, `hypoglycemia`, `offline`. By default the kit uses a bidirectional `DeviceSession` stream; add `--mode stream` for client streaming. Time runs fast (1 real minute = 2 simulated days), so a 3-day weight trend appears in about a minute.
+Scénarios : `stable`, `hf-decompensation`, `copd-desaturation`, `hypoglycemia`, `offline`.
 
-## Demo (about 10 minutes)
+Le temps est accéléré (`TIME_SCALE=2880` : 1 minute réelle ≈ 2 jours simulés).
 
-1. **admin.ward → Admission.** Admit Mohamed Ben Salah (heart failure). Watch WF-1 run its steps live: SOAP (certified summary, APCI, prior authorization), REST (profile, caregiver, visits), GraphQL (episode), gRPC (monitoring profile).
-2. **patient.bensalah → My care.** The booked visits and the welcome message (REST).
-3. **Start the home kit** with the command shown under the admission result.
-4. **dr.ayari → Live alerts** (gRPC-Web stream) and **Ward board** (GraphQL, refreshed by a subscription). Within about a minute the weight trend raises an URGENT alert; WF-2 checks coverage over SOAP, books an urgent nurse visit over REST and opens a case.
-5. **patient.bensalah → My care** now shows the urgent visit, and **My readings** shows his live vitals. **dr.ayari → Escalations:** resolve the case.
-6. **admin.ward → Coverage** shows the raw SOAP request and response with the WS-Security header; **Workflows** shows every step of every process.
+---
 
-Also try Sana Mejri (coverage refused, nothing created outside S1) and Hedi Gharbi (authorization under review, approved after polling).
+## Architecture (résumé)
 
-## Addresses (all through the gateway on port 8080)
-
-| What | Path |
-| --- | --- |
-| Web client | `/` |
-| Keycloak (sign-in, admin console) | `/auth/realms/homeward`, `/auth/admin` (admin / admin) |
-| REST API, Swagger UI, OpenAPI file | `/api/v1`, `/api/docs`, `/api/v1/openapi.yaml` |
-| SOAP endpoint and WSDL | `/soap/legacy`, `/soap/legacy?wsdl` |
-| GraphQL | `/graphql` (care team token) |
-| Orchestrator API | `/orchestrator/v1` (contract in `contracts/openapi/care-orchestrator.yaml`) |
-| gRPC-Web (browser) | `/homeward.telemetry.v1.TelemetryHub/*` |
-| Native gRPC (device kits) | port `9090` (StreamReadings and DeviceSession only) |
-
-## Demo data and accounts
-
-| Insured ID | Stay number | Person | Admission outcome |
+| Service | Protocole | Port interne | Rôle |
 | --- | --- | --- | --- |
-| 1000000001 | HIS-2026-000101 | Mohamed Ben Salah, heart failure | APCI recognized → completed |
-| 1000000002 | HIS-2026-000102 | Amira Trabelsi, diabetes | APCI recognized → completed |
-| 1000000003 | HIS-2026-000103 | Hedi Gharbi, COPD | under review for about 4 s, then granted at 70% |
-| 1000000004 | HIS-2026-000104 | Sana Mejri | rights closed → rejected |
+| S1 `legacy-bridge` | SOAP | 8081 | CNAM / SI hospitalier |
+| S2 `homecare-portal` | REST | 8082 | Portail patient |
+| S3 `virtual-ward` | GraphQL | 8083 | Tableau de bord soignants |
+| S4 `telemetry-hub` | gRPC | 50051 | Télémétrie et alertes |
+| S5 `care-orchestrator` | REST (client) | 8084 | Processus métier |
+| Passerelle Envoy | HTTP + gRPC-Web | **8080** (navigateur), **9090** (kit natif) | Point d'entrée unique |
 
-Users (Keycloak realm `homeward`, file `keycloak/realm-homeward.json`):
+Tout passe par **http://localhost:8080** sauf le gRPC natif du simulateur (**port 9090**).
 
-| Username | Password | Role | Notes |
+---
+
+## Tester chaque protocole (guide pas à pas)
+
+Objectif pédagogique : prouver au professeur que chaque service respecte son contrat, **en dehors** de l'interface web (comme dans un vrai projet : l'UI ne montre pas les commandes ni le XML brut).
+
+### Prérequis communs
+
+1. `docker compose up --build -d` et attendre que les services soient `healthy`.
+2. Obtenir un **jeton d'accès** pour les routes protégées :
+   - **Postman / curl** : `POST http://localhost:8080/auth/realms/homeward/protocol/openid-connect/token`  
+     Body `x-www-form-urlencoded` : `grant_type=password`, `client_id=homeward-web`, `username=admin.ward`, `password=admin123`  
+     → copier `access_token`.
+   - En-tête pour les appels : `Authorization: Bearer <access_token>`.
+
+Les routes SOAP et orchestrateur exigent le rôle **ADMIN** (compte `admin.ward`).
+
+---
+
+### 1. SOAP — SoapUI
+
+**Pourquoi SoapUI ?** Le CDC impose WSDL et un service « institutionnel » ; SoapUI est l'outil standard pour tester SOAP sans écrire de client.
+
+Il y a **deux niveaux de sécurité** : la passerelle vérifie le jeton Keycloak (en-tête HTTP), puis le service SOAP vérifie le **WS-Security UsernameToken** (en-tête SOAP), comme un vrai service institutionnel.
+
+1. Télécharger [SoapUI](https://www.soapui.org/downloads/soapui/) (version Open Source).
+2. **File → New SOAP Project** → *Initial WSDL* :  
+   `http://localhost:8080/soap/legacy?wsdl` → OK.  
+   SoapUI lit le contrat et liste toutes les opérations (le WSDL est public, pas besoin de jeton).
+3. Ouvrir **`consulterStatutAPCI` → Request 1** et remplacer tout le XML par :
+
+```xml
+<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:tns="http://homeward.tn/legacy/v1">
+  <soapenv:Header>
+    <wsse:Security xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">
+      <wsse:UsernameToken>
+        <wsse:Username>guichet</wsse:Username>
+        <wsse:Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordText">guichet-demo</wsse:Password>
+      </wsse:UsernameToken>
+    </wsse:Security>
+  </soapenv:Header>
+  <soapenv:Body>
+    <tns:consulterStatutAPCI>
+      <tns:identifiantUnique>1000000001</tns:identifiantUnique>
+      <tns:codeAffection>APCI-CARDIOPATHIE</tns:codeAffection>
+    </tns:consulterStatutAPCI>
+  </soapenv:Body>
+</soapenv:Envelope>
+```
+
+4. En bas de la fenêtre de requête, onglet **Headers** → **+** → nom `Authorization`, valeur `Bearer <token admin>` (jeton de `admin.ward`, voir *Prérequis*).
+5. Cliquer sur **▶ (Submit)** → réponse XML : `<statut>RECONNUE</statut>`, `<droitsOuverts>true</droitsOuverts>`, `<tauxPriseEnCharge>100</tauxPriseEnCharge>`.
+
+**Démonstrations d'erreur (SOAP Fault)** :
+- mauvais mot de passe `guichet-demo` → *Fault* d'authentification ;
+- `demanderAccordPrealable` avec `guichet` → *Fault* `NonAutorise` (compte guichet en **lecture seule**) ; avec `orchestrator` / `orchestrator-demo` → accepté (c'est le compte utilisé par l'orchestrateur) ;
+- sans l'en-tête `Authorization` → **401** renvoyé par la passerelle, avant même le service.
+
+**Autres opérations** : `consulterAccordPrealable`, `obtenirCompteRenduSortieCertifie` (compte rendu de sortie signé HMAC), `demanderReadmission`, `demanderAvenantAccord`, `annulerAccordPrealable`.
+
+**Fichier contrat** : `contracts/wsdl/legacy-bridge.wsdl`.
+
+---
+
+### 2. REST — Postman (ou Swagger UI)
+
+**Pourquoi Postman ?** Le portail patient est une API REST CRUD ; Postman permet de montrer verbes HTTP, codes de statut et OpenAPI.
+
+**Option A — Swagger dans le navigateur**
+
+1. Ouvrir http://localhost:8080/api/docs (documentation générée).
+2. Contrat source : http://localhost:8080/api/v1/openapi.yaml
+
+**Option B — Postman**
+
+1. Importer l'OpenAPI : `contracts/openapi/homecare-portal.yaml` (ou l'URL ci-dessus).
+2. Exemple **liste des créneaux** :  
+   `GET http://localhost:8080/api/v1/visit-slots?zone=TUNIS-NORD&type=NURSE_VISIT`  
+   + `Authorization: Bearer <token>` (n'importe quel rôle connecté).
+3. Exemple **créer une visite** (patient) :  
+   `POST http://localhost:8080/api/v1/visits`  
+   Body JSON : `{ "patientId": "<id>", "type": "NURSE_VISIT", "slotId": "<slotId>" }`  
+   avec le token **patient.bensalah** → 201 Created.
+4. Montrer un **403** en appelant un autre `patientId` avec le compte patient (contrôle d'accès).
+
+---
+
+### 3. GraphQL — Postman ou GraphiQL
+
+**Pourquoi ?** Le CDC exige des requêtes personnalisées pour le tableau de bord (un seul aller-retour, champs choisis).
+
+1. `POST http://localhost:8080/graphql`
+2. Headers : `Content-Type: application/json`, `Authorization: Bearer <token dr.ayari ou nurse.hamdi>`
+3. Body :
+
+```json
+{
+  "query": "query { wardStats { activeEpisodes openEscalations } episodes(first: 5, filter: { status: [ACTIVE, ESCALATED] }) { items { id condition status summary { displayName } } } }"
+}
+```
+
+4. Expliquer : une requête récupère **statistiques + liste filtrée** ; en REST il faudrait plusieurs endpoints.
+
+**Schéma** : `contracts/graphql/virtual-ward.graphqls`.
+
+---
+
+### 4. gRPC — grpcurl (+ simulateur)
+
+**Pourquoi grpcurl ?** Montre le contrat `.proto` et le streaming ; le simulateur Python joue le rôle du capteur IoT du CDC.
+
+Le port natif **9090** est réservé aux kits à domicile : la passerelle n'y autorise que `StreamReadings` (envoi de mesures) et `DeviceSession` (session bidirectionnelle). Les autres méthodes (`WatchVitals`, `SubscribeAlerts`, `GetLatestReadings`…) sont appelées par le navigateur en gRPC-Web via le port 8080 avec un jeton.
+
+**a) Jouer le capteur à la main avec grpcurl (client streaming)** — pas besoin d'installer grpcurl, on utilise son image Docker. Dans le terminal Ubuntu, à la racine du projet :
+
+```bash
+PID=<patientId>
+printf '{"deviceId":"demo","patientId":"%s","metric":"HEART_RATE","value":82}\n{"deviceId":"demo","patientId":"%s","metric":"HEART_RATE","value":85}\n' $PID $PID \
+  | docker run --rm -i --network host -v "$(pwd)/contracts/proto":/proto fullstorydev/grpcurl \
+      -plaintext -import-path /proto -proto telemetry.proto -d @ \
+      localhost:9090 homeward.telemetry.v1.TelemetryHub/StreamReadings
+```
+
+Résultat attendu : `{ "accepted": 2 }`. Les deux mesures envoyées dans **un seul flux** apparaissent en direct dans **Signes vitaux** (patient) / **Dossier patient** (soignant). Point à expliquer : grpcurl lit le fichier `.proto` (pas de JSON libre comme en REST), et le message est sérialisé en **Protobuf binaire** sur HTTP/2.
+
+**b) Le simulateur Python (scénario complet)** :
+
+```bash
+docker compose run --rm simulator --patient <patientId> --kit HEART_FAILURE --scenario hf-decompensation
+```
+
+Le simulateur ouvre une session **bidirectionnelle** `DeviceSession` (option `--mode stream` pour `StreamReadings`) et envoie poids, fréquence cardiaque et tension. Le hub applique les règles de surveillance et émet une alerte (stream serveur `SubscribeAlerts`), que l'orchestrateur reçoit et traite (WF-2).
+
+Les 4 types d'appels gRPC sont utilisés : **unaire** (`UpsertMonitoringProfile`, `AcknowledgeAlert`), **stream client** (`StreamReadings`), **stream serveur** (`WatchVitals`, `SubscribeAlerts`), **bidirectionnel** (`DeviceSession`).
+
+**Fichier contrat** : `contracts/proto/telemetry.proto`.
+
+---
+
+### 5. Orchestrateur (processus métier CDC Partie A)
+
+**Pourquoi Postman ?** Ce n'est pas un 5ᵉ protocole imposé : c'est le **service d'orchestration** qui enchaîne SOAP → REST → GraphQL → gRPC.
+
+1. `POST http://localhost:8080/orchestrator/v1/admissions`  
+   Header : `Authorization: Bearer <token admin>`  
+   Body (exemple) :
+
+```json
+{
+  "identifiantUnique": "1000000001",
+  "numeroSejour": "HIS-2026-000101",
+  "condition": "HEART_FAILURE",
+  "zone": "TUNIS-NORD"
+}
+```
+
+2. Réponse : `workflowId` →  
+   `GET http://localhost:8080/orchestrator/v1/workflows/<workflowId>`  
+   pour voir les étapes (équivalent à l'écran **Suivi processus** dans l'UI).
+
+Contrat : `contracts/openapi/care-orchestrator.yaml`.
+
+---
+
+## Données de test (CNAM)
+
+| N° assuré | Séjour | Personne | Résultat admission |
 | --- | --- | --- | --- |
-| `patient.bensalah` | `patient123` | PATIENT | insured 1000000001: sees only his own records and vitals |
-| `patient.trabelsi` | `patient123` | PATIENT | insured 1000000002 |
-| `patient.gharbi` | `patient123` | PATIENT | insured 1000000003 |
-| `nurse.hamdi` | `nurse123` | NURSE | staff NUR-01 (TUNIS-NORD) |
-| `dr.ayari` | `doctor123` | PHYSICIAN | staff PHY-01 |
-| `admin.ward` | `admin123` | ADMIN | admissions, workflows, coverage, capacity |
+| 1000000001 | HIS-2026-000101 | Mohamed Ben Salah | Couverture OK |
+| 1000000002 | HIS-2026-000102 | Amira Trabelsi | Couverture OK |
+| 1000000003 | HIS-2026-000103 | Hedi Gharbi | Accord en étude puis accordé |
+| 1000000004 | HIS-2026-000104 | Sana Mejri | Droits fermés → refus |
 
-| Route | Who may call it |
-| --- | --- |
-| `/auth`, `/api/docs`, `GET /soap/legacy?wsdl`, `/` | anyone (public) |
-| `/api/v1/*`, gRPC-Web | any signed-in role; a patient only reaches their own records and vitals (checked in S2 and S4) |
-| `/graphql` | NURSE, PHYSICIAN, ADMIN |
-| `/soap/*`, `/orchestrator/*` | ADMIN |
+---
 
-SOAP (WS-Security UsernameToken): `orchestrator` / `orchestrator-demo` can read and write; `guichet` / `guichet-demo` is read-only and is used by the web coverage desk.
+## Tests automatiques (optionnel)
 
-## Run without Docker
-
-Needs Node 22 or later; Python 3 with `grpcio` for the simulator; an Envoy binary for the gateway and Keycloak 26 (Java 21) for sign-in.
+Node.js n'étant pas installé sous Windows, on lance les tests dans un conteneur Node (terminal Ubuntu, racine du projet) :
 
 ```bash
-for s in services/*/; do (cd "$s" && npm ci); done
-ENVOY=/path/to/envoy KEYCLOAK_HOME=/path/to/keycloak-26.0.7 scripts/run-local.sh --fresh   # --fresh resets the local databases
-pip install -r simulator/requirements.txt
-python simulator/simulate.py --patient <patientId> --kit HEART_FAILURE --scenario hf-decompensation
+docker run --rm --network host -v "$(pwd)":/repo -w /repo/scripts node:22-alpine \
+  sh -c "npm ci --silent && node e2e.mjs"
 ```
 
-Without Envoy the services still run on their own ports (SOAP 8081, REST 8082, GraphQL 8083, gRPC 50051, orchestrator 8084), but the web client needs the gateway. Keycloak runs on 8180 and is reached through the gateway at `/auth`. Logs go to `.local/logs/`.
+7 scénarios d'acceptation via la passerelle : admission réussie, refus CNAM, +2 kg en 3 jours → escalade URGENTE, alerte répétée rattachée au cas ouvert, hypoglycémie → CRITIQUE, kit silencieux → WATCH, règles d'accès (jetons, rôles, dossier personnel).
 
-## Tests
+---
 
-```bash
-cd scripts && npm ci
-node e2e.mjs           # E2E-1, 2, 4, 5, 6, 8, 9 through the gateway, signed in with the demo accounts
-node e2e.mjs --chaos   # adds E2E-3 and E2E-7, which stop and restart a service (docker compose stop/start)
-```
-
-Without Docker, set `STOP_CMD` and `START_CMD` (`{svc}` is replaced by the service name), for example:
-
-```bash
-STOP_CMD='pkill -f "[s]ervices/{svc}/server.js"; sleep 1' \
-START_CMD='cd .. && (DB_PATH=.local/data/{svc}.db TIME_SCALE=2880 ALERT_COOLDOWN_SECONDS=20 nohup node services/{svc}/server.js >> .local/logs/{svc}.log 2>&1 &); sleep 1.5' \
-node e2e.mjs --chaos
-```
-
-| ID | Scenario | Checks |
-| --- | --- | --- |
-| E2E-1 | admission, happy path | WF-1 completed; patient and episode active; 3 visits booked |
-| E2E-2 | coverage refused | WF-1 rejected; no call outside SOAP |
-| E2E-3 | telemetry hub down during admission | compensations in reverse order |
-| E2E-4 | heart failure, +2 kg in 3 days | URGENT; urgent visit booked in the portal |
-| E2E-5 | glucose below 54 mg/dL | CRITICAL; bed request and teleconsultation; episode escalated |
-| E2E-6 | device silent for 24 simulated hours | WATCH; case opened; check-in request in the inbox |
-| E2E-7 | legacy system down during an URGENT alert | visit still booked; case flagged "coverage to regularize" |
-| E2E-8 | the same problem alerts again | joins the open case; no second urgent visit |
-| E2E-9 | access rules | no token 401; patient blocked from another patient's record, the ward board and workflows (403); forged identity header ignored; nurse blocked from admissions |
-
-The demo scenario PDF walks through one patient's journey by hand and maps each step to the CDC.
-
-## Configuration
-
-| Variable | Default | Effect |
-| --- | --- | --- |
-| `TIME_SCALE` | 2880 in compose and `run-local.sh` (1 if unset) | simulated seconds per real second (hub, simulator and tests must match) |
-| `ALERT_COOLDOWN_SECONDS` | 20 in compose and `run-local.sh` (30 if unset) | minimum gap between two alerts of the same rule for one patient |
-| `LEGACY_REVIEW_SECONDS` | 4 | how long an authorization stays under review; above about 9 s, admissions end `PENDING_COVERAGE` |
-| `CERT_SECRET` | `demo-his-signing-secret` | key used to sign and verify certified discharge summaries (S1 and S5 must match) |
-| `SOAP_PASSWORD` | `orchestrator-demo` | the orchestrator's WS-Security password |
-
-## Repository layout
+## Structure du dépôt
 
 ```
-contracts/   OpenAPI, WSDL + XSD, GraphQL SDL, .proto: loaded at runtime by services and clients
-services/    legacy-bridge · homecare-portal · virtual-ward · telemetry-hub · care-orchestrator
-gateway/     Envoy configuration (routes, JWT check, role rules, gRPC-Web filter, access log)
-keycloak/    the realm: roles, the public web client, demo users
-web/         the single web client: HTML, three ES modules (screens, sign-in, gRPC-Web), protobufjs
-simulator/   Python home kit (gRPC client and bidirectional streaming)
-scripts/     run-local.sh (no Docker), e2e.mjs (acceptance tests), build-demo-scenario.py (PDF + commands file, Montserrat in scripts/fonts)
-docs/        SOC-JUSTIFICATION.md, HomeWard-Demo-Scenario.pdf, demo-commands.txt, img/ (screenshots)
+contracts/     OpenAPI, WSDL, GraphQL SDL, .proto
+services/      5 microservices (Node.js, code lisible niveau débutant++)
+gateway/       Configuration Envoy
+web/           Client web unique (HTML/CSS/JS, sans framework)
+simulator/     Capteur IoT virtuel (Python + gRPC)
+keycloak/      Utilisateurs et rôles démo
+scripts/       Tests E2E, run-local.sh
+docs/          Justification SOC, déroulé de la soutenance (PRESENTATION.md)
 ```
 
-## Status and limitations
+---
 
-- **Tested:** the 9 acceptance scenarios pass through the Envoy gateway with Keycloak sign-in; every screen was checked in Chrome for each role.
-- **Built and started with Docker** on Windows (Docker Desktop) before the sign-in was added; the Keycloak container itself was tested outside Docker with the same realm and settings. Run `docker compose up --build -d` once before the demo.
-- Sign-in uses the direct grant (the app's own form), like the reference project; a production deployment would use the authorization code flow with PKCE (the client already allows it). No TLS in the demo.
-- Device kits on port 9090 are not authenticated (they may only send readings); production kits would use mutual TLS.
-- Synthetic data only; clinical thresholds are illustrative and configurable.
+## Limites connues (à mentionner en soutenance)
+
+- Données **fictives** uniquement.
+- Pas de TLS en local (démo).
+- Keycloak en mode dev (acceptable pour un projet universitaire).
+- Le client web consomme les services via la passerelle ; les protocoles se **démonstrent** avec SoapUI, Postman et grpcurl comme ci-dessus.
