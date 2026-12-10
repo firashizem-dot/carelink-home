@@ -13,7 +13,7 @@ HomeWard is our Service Oriented Computing project (ING GINF, 3rd year, 2026–2
 An Envoy gateway is the only entry point (port 8080 for the browser, port 9090 for device kits). Keycloak signs users in (OpenID Connect): the gateway checks the token and the role on every route, and the services check that a patient only reaches their own records. One web client serves patients, nurses, physicians and administrators. All data is synthetic.
 
 - **Why each choice was made:** [`docs/SOC-JUSTIFICATION.md`](docs/SOC-JUSTIFICATION.md)
-- **How to test every scenario by hand:** [`docs/HomeWard-Test-Guide.pdf`](docs/HomeWard-Test-Guide.pdf)
+- **Demo scenario for the professor** (each CDC element, the tool, the expected result): [`docs/HomeWard-Demo-Scenario.pdf`](docs/HomeWard-Demo-Scenario.pdf), with every command in plain text in [`docs/demo-commands.txt`](docs/demo-commands.txt)
 
 ## Quick start (Docker)
 
@@ -124,7 +124,7 @@ node e2e.mjs --chaos
 | E2E-8 | the same problem alerts again | joins the open case; no second urgent visit |
 | E2E-9 | access rules | no token 401; patient blocked from another patient's record, the ward board and workflows (403); forged identity header ignored; nurse blocked from admissions |
 
-The PDF test guide covers the same scenarios by hand, plus the daily features of each role.
+The demo scenario PDF walks through one patient's journey by hand and maps each step to the CDC.
 
 ## Configuration
 
@@ -145,8 +145,8 @@ gateway/     Envoy configuration (routes, JWT check, role rules, gRPC-Web filter
 keycloak/    the realm: roles, the public web client, demo users
 web/         the single web client: HTML, three ES modules (screens, sign-in, gRPC-Web), protobufjs
 simulator/   Python home kit (gRPC client and bidirectional streaming)
-scripts/     run-local.sh (no Docker), e2e.mjs (acceptance tests), build-test-guide.py
-docs/        SOC-JUSTIFICATION.md, HomeWard-Test-Guide.pdf
+scripts/     run-local.sh (no Docker), e2e.mjs (acceptance tests), build-demo-scenario.py (PDF + commands file, Montserrat in scripts/fonts)
+docs/        SOC-JUSTIFICATION.md, HomeWard-Demo-Scenario.pdf, demo-commands.txt, img/ (screenshots)
 ```
 
 ## Status and limitations

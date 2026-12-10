@@ -230,7 +230,7 @@ Heterogeneity is still demonstrated: a Python device kit, a browser client and a
 | R1 interoperable connected-hospital and home platform | Virtual ward (hospital-at-home) | demo, `E2E-1`…`E2E-8` |
 | R2 ≥4 services, one per protocol | S1 SOAP, S2 REST, S3 GraphQL, S4 gRPC | `services/` |
 | R3 single web client | `web/` | screens for patients, practitioners (nurse, physician) and administrators |
-| R4 practitioners, patients, administrators | Keycloak roles PATIENT, NURSE, PHYSICIAN, ADMIN; one menu per role | `E2E-9`, test guide Part A |
+| R4 practitioners, patients, administrators | Keycloak roles PATIENT, NURSE, PHYSICIAN, ADMIN; one menu per role | `E2E-9`, demo scenario steps 4 and 12 |
 | R5.1–R5.4 protocol roles | sections 2.1–2.4 above | contracts + tests |
 | R6 orchestrated business process | WF-1 saga, WF-2 escalation | `E2E-1`…`E2E-8` |
 | R7.1 API gateway | Envoy, only published ports | `gateway/envoy.yaml`, compose |

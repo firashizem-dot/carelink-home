@@ -1,0 +1,46 @@
+HomeWard demo scenario - commands
+Windows PowerShell, in the project folder. Copy one block at a time.
+Lines starting with # are comments. Same numbering as docs/HomeWard-Demo-Scenario.pdf.
+
+# Step 1 - Start the platform - PowerShell window 1 - project folder
+docker compose up --build -d
+docker compose ps
+
+# Step 1 - Start the platform - Only if the gateway shows no 0.0.0.0 port
+docker compose up -d --force-recreate gateway
+
+# Step 2 - One entry point: the API gateway - PowerShell window 1
+curl.exe -i http://localhost:8080/api/v1/patients
+
+# Step 3 - The four contracts - Browser addresses
+http://localhost:8080/api/docs
+http://localhost:8080/soap/legacy?wsdl
+
+# Step 4 - Sign in: one web client, one menu per role - Browser address
+http://localhost:8080
+
+# Step 8 - Start the virtual home kit (gRPC streaming) - PowerShell window 2 - alternative to copying from the admission screen
+$ID = "paste-the-patient-ID-here"
+docker compose run --rm simulator --patient $ID --kit HEART_FAILURE --scenario hf-decompensation
+
+# Step 12 - Each role stays in its lane - PowerShell window 1 - sign in as patient.bensalah
+$KC = "http://localhost:8080/auth/realms/homeward/protocol/openid-connect/token"
+$F = "grant_type=password&client_id=homeward-web"
+$R = curl.exe -s $KC -d $F -d username=patient.bensalah -d password=patient123
+$H = "Authorization: Bearer " + ($R | ConvertFrom-Json).access_token
+
+# Step 12 - Each role stays in its lane - PowerShell window 1 - three checks
+(curl.exe -s -H $H http://localhost:8080/api/v1/patients | ConvertFrom-Json).lastName
+curl.exe -s -i -H $H http://localhost:8080/graphql
+curl.exe -s -i -H $H http://localhost:8080/orchestrator/v1/workflows
+
+# To stop - PowerShell window 2: press Ctrl+C, then in window 1
+docker compose down
+
+# To replay the demo from zero (also deletes the demo data)
+docker compose down -v
+docker compose up --build -d
+
+# Saga compensation - PowerShell window 1
+docker compose stop telemetry-hub
+docker compose start telemetry-hub

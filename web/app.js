@@ -194,9 +194,10 @@ function hero(series) {
 const visitRow = (v, actions = '') => `<div class="row"><span class="dot">${new Date(v.scheduledAt).getDate()}</span>
   <span class="grow"><b>${label(v.type)}</b><small>${fmt(v.scheduledAt)} · ${esc(v.staffId)}${v.notes ? ` · ${esc(v.notes)}` : ''}</small></span>
   ${v.priority === 'URGENT' ? badge('URGENT') : ''} ${badge(v.status)}<span class="acts">${actions}</span></div>`;
+// Each view receives `show`, guarded by go(): a slow view never overwrites the page the user has moved to.
 const V = {
   // ----- patient -----
-  async care() {
+  async care(show) {
     const [visits, inbox] = await Promise.all([rest('GET', `/visits?${qs({ patientId: S.who })}`), rest('GET', `/patients/${S.who}/notifications`)]);
     const open = visits.filter((v) => ['REQUESTED', 'CONFIRMED'].includes(v.status));
     show(`<div class="grid2">${card('calendar', 'Upcoming home visits', list(open, (v) => visitRow(v,
@@ -204,7 +205,7 @@ const V = {
       ${card('bell', 'Inbox', list(inbox, (n) => `<div class="row"><span class="dot">${icon(n.kind === 'ALERT' ? 'siren' : 'bell')}</span><span class="grow"><b>${n.read ? '' : '• '}${esc(n.text)}</b>
         <small>${fmt(n.createdAt)} · for ${label(n.audience)}</small></span><span class="acts">${n.read ? '' : btn('Mark read', 'notif-read', { id: n.notificationId }, 'small ghost')}</span></div>`), [P('REST')])}</div>`);
   },
-  async book() {
+  async book(show) {
     const p = S.patients[S.who];
     const slots = await rest('GET', `/visit-slots?${qs({ zone: p.zone, type: S.bookType })}`);
     const byDay = slots.slice(0, 60).reduce((m, s) => { const d = new Date(s.startAt).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' }); (m[d] ||= []).push(s); return m; }, {});
@@ -213,7 +214,7 @@ const V = {
       ${S.moving ? btn('Stop moving', 'move-cancel', {}, 'small ghost') : ''}</form><p class="muted">Free slots in your zone (${esc(p.zone)}). Urgent visits are booked by your care team.</p>
       <div class="slots">${Object.entries(byDay).map(([d, ss]) => `<div><h3>${esc(d)}</h3><div class="slot-chips">${ss.map((s) => `<button data-act="slot-book" data-id="${esc(s.slotId)}">${hhmm(s.startAt)}<small>${esc(s.staffId)}</small></button>`).join('')}</div></div>`).join('') || '<p class="empty">No free slot.</p>'}</div>`, [P('REST')]));
   },
-  async checkin() {
+  async checkin(show) {
     const reps = await rest('GET', `/patients/${S.who}/symptom-reports`);
     const slider = (k, t) => `<label>${t} <output>3</output><input type="range" name="${k}" min="0" max="10" value="3" oninput="this.previousElementSibling.value=this.value"></label>`;
     show(`<div class="grid2">${card('check', 'How do you feel today?', `<form data-form="checkin">${slider('breathlessness', 'Breathlessness')}${slider('swelling', 'Swelling')}${slider('fatigue', 'Fatigue')}
@@ -221,21 +222,21 @@ const V = {
       ${card('doc', 'History', table(reps, [['Date', (r) => r.date], ['Breath', (r) => r.breathlessness], ['Swelling', (r) => r.swelling], ['Fatigue', (r) => r.fatigue], ['Comment', (r) => esc(r.comment)]],
     (r) => btn('Delete', 'report-del', { id: r.reportId }, 'small ghost')))}</div>`);
   },
-  async supplies() {
+  async supplies(show) {
     const reqs = await rest('GET', `/patients/${S.who}/supply-requests`);
     show(`<div class="grid2">${card('box', 'Request supplies', `<form data-form="supply"><label>Item<select name="item">${opts(['TEST_STRIPS', 'DRESSINGS', 'BATTERIES', 'OXYGEN_TUBING', 'OTHER'])}</select></label>
       <label>Quantity<input type="number" name="quantity" min="1" max="50" value="1" style="width:90px"></label><label style="flex:1">Note<input name="note" maxlength="300"></label><button class="btn">Request</button></form>`, [P('REST')])}
       ${card('doc', 'My requests', list(reqs, (r) => `<div class="row"><span class="dot">${r.quantity}</span><span class="grow"><b>${label(r.item)}</b><small>${fmt(r.createdAt)}${r.note ? ` · ${esc(r.note)}` : ''}</small></span>
         ${badge(r.status)}<span class="acts">${r.status === 'REQUESTED' ? btn('Withdraw', 'supply-del', { id: r.requestId }, 'small ghost') : ''}</span></div>`))}</div>`);
   },
-  async readings() {
+  async readings(show) {
     show(`<div class="grid2"><div id="vitals"></div>${card('pulse', 'How this works', `<p>Your home kit sends each measurement to the telemetry hub over <b>gRPC</b> (bidirectional stream).
       This page subscribes with <b>gRPC-Web</b> (server streaming <span class="mono">WatchVitals</span>) through the gateway, which checks that these vitals are yours.</p>
       <p class="muted">If a reading crosses your plan's limits, an alert starts the escalation workflow: your nurse may call you, book an urgent visit, or start a teleconsultation.</p>`, [P('gRPC-Web')])}</div>`);
     liveVitals('vitals', S.who, 'hero');
   },
   // ----- nurse -----
-  async tour() {
+  async tour(show) {
     const visits = await rest('GET', `/visits?${qs({ staffId: S.who, date: S.tourDate })}`);
     const days = [...Array(7)].map((_, k) => { const d = new Date(); d.setDate(d.getDate() + k - 1); return d.toISOString().slice(0, 10); });
     show(card('route', `Tour of ${esc(S.user.name)} (${esc(S.who)})`, `<div class="days">${days.map((d) => `<button class="${d === S.tourDate ? 'on' : ''}" data-act="tour-day" data-d="${d}">
@@ -245,7 +246,7 @@ const V = {
         ? btn('Confirm', 'visit-set', { id: v.visitId, s: 'CONFIRMED' }) : v.status === 'CONFIRMED' ? btn('Done', 'visit-set', { id: v.visitId, s: 'DONE' }) + btn('Missed', 'visit-set', { id: v.visitId, s: 'MISSED' }, 'small ghost') : ''}</span></div>`)}`, [P('REST')]));
   },
   // ----- clinicians -----
-  async board() {
+  async board(show) {
     const f = S.boardFilter;
     show(card('grid', 'Virtual ward', `<form data-form="board-filter"><label>Status<select name="status">${opts(['OPEN_EPISODES', 'ADMITTING', 'CLOSED', 'CANCELLED'], f.status, { OPEN_EPISODES: 'Active + escalated' })}</select></label>
       <label>Condition<select name="condition"><option value="">All</option>${opts(['HEART_FAILURE', 'COPD', 'DIABETES'], f.condition)}</select></label>
@@ -257,7 +258,7 @@ const V = {
     live.push(subscribe(sub, (d) => { const c = d.data.escalationOpened; toast(`New ${c.severity} case: ${c.message}`); loadBoard(); }));
     await loadBoard();
   },
-  async p360() {
+  async p360(show) {
     const items = (await gql('{ episodes(first: 100, filter: { status: [ACTIVE, ESCALATED, CLOSED] }) { items { id status condition summary { displayName } } } }')).episodes.items;
     if (!S.episodeId && items.length) S.episodeId = items[0].id;
     if (!S.episodeId) return show(card('user', 'Patient 360', '<p class="empty">No episode yet. The ward administrator admits patients.</p>'));
@@ -283,7 +284,7 @@ const V = {
         ${list(e.notes, (n) => `<div class="row"><span class="dot">${esc((n.author || '?').slice(0, 2).toUpperCase())}</span><span class="grow"><b>${esc(n.text)}</b><small>${esc(n.author)} · ${fmt(n.createdAt)}</small></span></div>`)}`, [P('GraphQL')])}`);
     liveVitals('vitals', e.patientId);
   },
-  async alerts() {
+  async alerts(show) {
     show(card('siren', 'Live alert feed', '<div id="alert-list"><p class="empty">Listening…</p></div>', [P('gRPC-Web'), '<span class="chip soft">server streaming; unacknowledged alerts replayed first</span>']));
     const items = []; S.alertItems = items;
     S.alertDraw = () => { const el = $('alert-list'); if (el) el.innerHTML = list(items, (a) => `<div class="row sev-${a.severity}"><span class="dot">${num(a.observedValue)}</span>
@@ -293,12 +294,12 @@ const V = {
     grpc('SubscribeAlerts', 'AlertSubscription', 'Alert', { includeUnacknowledged: true }, { signal: ac.signal, onMessage: (a) => { items.unshift(a); S.alertDraw(); } })
       .catch((e) => e.name !== 'AbortError' && toast(`gRPC-Web: ${e.message}`, true));
   },
-  async escalations() {
+  async escalations(show) {
     const { escalations } = await gql('{ escalations(filter: { status: OPEN }) { id episodeId patientId severity ruleId message status openedAt responseSeconds flags actions { type status reference } } }');
     show(card('flag', 'Open escalation cases', list(escalations, (c) => caseRow(c, btn('Open patient', 'open-episode', { id: c.episodeId }, 'small ghost') + btn('Resolve', 'case-resolve', { id: c.id }))), [P('GraphQL')]));
   },
   // ----- administrator -----
-  async admit() {
+  async admit(show) {
     show(`<div class="grid2">${card('plus', 'Admit a discharged patient (WF-1)', `<form data-form="admit"><label style="flex:1 1 100%">Insured person (legacy system)<select name="who">${INSURED.map((x, k) => `<option value="${k}">${esc(x[3])}</option>`).join('')}</select></label>
       <label>Zone<select name="zone">${opts(ZONES)}</select></label><label>Phone<input name="phone" value="+216 98 000 000"></label>
       <label>Caregiver name<input name="cgName" value="Family member"></label><label>Relation<input name="cgRelation" value="daughter"></label>
@@ -306,18 +307,18 @@ const V = {
       <p class="muted">The orchestrator then calls SOAP (coverage), REST (profile, visits), GraphQL (episode) and gRPC (monitoring), and undoes its steps if one fails.</p>`, [P('Orchestrator')])}
       <section class="panel" id="wf-panel">${head('flow', 'Step log')}<p class="empty">The saga's steps appear here, one line per service call.</p></section></div>`);
   },
-  async workflows() {
+  async workflows(show) {
     const rows = await orch('GET', '/workflows?limit=60');
     show(`<div class="grid2">${card('flow', 'Workflow monitor', table(rows, [['Started', (w) => fmt(w.createdAt)], ['Type', (w) => label(w.type)], ['Status', (w) => badge(w.status)],
       ['Subject', (w) => esc(w.type === 'ADMISSION' ? `${w.input.identifiantUnique} ${w.input.condition}` : `${w.input.severity} ${w.input.ruleId}`)]], null, { act: 'open-workflow', id: (w) => w.workflowId }), [P('Orchestrator')])}
       <section class="panel" id="wf-panel">${head('flow', 'Step log')}<p class="empty">Click a workflow to see its steps.</p></section></div>`);
   },
-  async coverage() {
+  async coverage(show) {
     show(`<div class="grid2">${card('shield', 'APCI status', `<form data-form="apci"><label>Insured ID<input name="id" value="1000000001"></label><label>Condition<select name="code">${opts(['APCI-CARDIOPATHIE', 'APCI-DIABETE', 'APCI-INSUF-RESP'])}</select></label><button class="btn">Ask CNAM</button></form><div id="apci-out"></div>`, [P('SOAP'), '<span class="mono">consulterStatutAPCI</span>'])}
       ${card('doc', 'Prior authorization', `<form data-form="accord"><label>Authorization number<input name="num" value="AP1-${new Date().getFullYear()}-000001"></label><button class="btn">Look up</button></form><div id="accord-out"></div>`, [P('SOAP'), '<span class="mono">consulterAccordPrealable</span>'])}</div>
       <p class="muted">The desk signs SOAP messages with the read-only WS-Security account <span class="mono">guichet</span> (write operations are refused with a typed SOAP fault), and the gateway also requires your administrator token.</p>`);
   },
-  async capacity() {
+  async capacity(show) {
     const [slots, data] = await Promise.all([rest('GET', '/visit-slots'), gql('{ careTeam { id name role zone } episodes(first: 100, filter: { status: [ACTIVE, ESCALATED] }) { items { id summary { displayName } } } }')]);
     show(`<div class="grid2">${card('calendar', 'Publish a slot', `<form data-form="slot"><label>Staff<select name="staffId">${opts(data.careTeam.map((m) => m.id))}</select></label>
       <label>Zone<select name="zone">${opts(ZONES)}</select></label><label>Type<select name="type">${opts(['NURSE_VISIT', 'PHYSICIAN_HOME_VISIT', 'DEVICE_INSTALLATION'])}</select></label>
@@ -397,6 +398,7 @@ function showSoap(target, r) {
 
 // ---------- actions (buttons) and forms ----------
 const ACT = {
+  recheck: () => go('care'),
   'visit-set': async (d) => { await rest('PATCH', `/visits/${d.id}`, { status: d.s }); toast(`Visit ${d.s.toLowerCase()}`); go(S.tab); },
   'visit-cancel': async (d) => { await rest('DELETE', `/visits/${d.id}`); toast('Visit cancelled'); go(S.tab); },
   'visit-move': (d) => { S.moving = d.id; S.bookType = d.type; go('book'); },
@@ -462,12 +464,33 @@ document.addEventListener('submit', async (e) => {
 });
 
 // ---------- navigation ----------
+let navSeq = 0;
 async function go(tab) {
   stopLive();
+  const mine = ++navSeq;
+  const render = (html) => { if (mine === navSeq) show(html); };
+  if (S.role === 'patient' && !S.who) await findMyRecord(); // admitted since sign-in?
+  if (mine !== navSeq) return;
+  const waiting = S.role === 'patient' && !S.who;
+  const tabs = waiting ? TABS.patient.slice(0, 1) : TABS[S.role];
+  if (!tabs.some(([k]) => k === tab)) tab = tabs[0][0];
   S.tab = tab;
-  $('tabs').innerHTML = TABS[S.role].map(([k, t, ic]) => `<button class="${k === tab ? 'on' : ''}" data-tab="${k}">${icon(ic)}${t}</button>`).join('');
-  if (S.role === 'patient' && !S.who) return show(card('home', 'Not in the virtual ward yet', '<p class="empty">You will see your visits and readings here once the ward administrator has admitted you.</p>'));
-  try { await V[tab](); } catch (err) { show(card('siren', 'Something went wrong', `<p>${badge('FAILED')} ${esc(err.message)}</p>`)); }
+  $('tabs').innerHTML = tabs.map(([k, t, ic]) => `<button class="${k === tab ? 'on' : ''}" data-tab="${k}">${icon(ic)}${t}</button>`).join('');
+  if (waiting) return waitForAdmission(render);
+  try { await V[tab](render); } catch (err) { render(card('siren', 'Something went wrong', `<p>${badge('FAILED')} ${esc(err.message)}</p>`)); }
+}
+// A patient's own ACTIVE record (the REST service returns only theirs); it appears when the admission workflow completes.
+async function findMyRecord() {
+  await loadPatients();
+  const mine = Object.values(S.patients).filter((p) => p.status === 'ACTIVE').sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  S.who = mine.length ? mine[0].patientId : '';
+}
+// Not admitted yet: one tab, and the page checks again every 5 s so it opens by itself after the admission.
+function waitForAdmission(render) {
+  render(card('home', 'Not in the virtual ward yet', `<p class="empty">Your visits, check-ins, supplies and live readings appear here once the ward administrator has admitted you.
+    This page checks again every 5 seconds.</p>${btn('Check now', 'recheck')}`));
+  const t = setInterval(async () => { try { await findMyRecord(); if (S.who) go('care'); } catch { /* next try */ } }, 5000);
+  live.push({ close: () => clearInterval(t) });
 }
 $('tabs').addEventListener('click', (e) => { const b = e.target.closest('[data-tab]'); if (b) go(b.dataset.tab); });
 
@@ -505,11 +528,8 @@ async function startApp() {
   $('hello-title').textContent = `Good ${h < 12 ? 'morning' : h < 18 ? 'afternoon' : 'evening'}, ${u.firstName}`;
   $('hello-sub').textContent = SUBTITLE[u.role];
   $('today').innerHTML = `${icon('calendar')} ${new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}`;
-  await loadPatients(); // a patient only receives their own records (checked by the REST service)
-  if (u.role === 'patient') {
-    const mine = Object.values(S.patients).filter((p) => p.status === 'ACTIVE').sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    S.who = mine.length ? mine[0].patientId : '';
-  } else if (u.role !== 'admin') S.who = u.staffId || '';
+  if (u.role === 'patient') await findMyRecord(); // a patient only receives their own records (checked by the REST service)
+  else { await loadPatients(); if (u.role !== 'admin') S.who = u.staffId || ''; }
   go(TABS[S.role][0][0]);
 }
 
